@@ -1651,8 +1651,7 @@ CANCEL is called if none is, or if they can't be listed."
               ((eq existing (current-buffer))
                (message "This is that session"))
               ((buffer-live-p existing)
-               (when cancel (funcall cancel))
-               (alcove--show existing))
+               (alcove--replace-with existing))
               (t (alcove--start-over agent id conn)))))
          cancel))
     ((error quit)
@@ -1696,6 +1695,17 @@ CANCEL is called if none is, or if they can't be listed."
       (alcove--answer block nil))
     (alcove--status "Stopping"))
    (t (alcove-dismiss))))
+
+(defun alcove--replace-with (other)
+  "Put the popup OTHER in this one's place, and close this one.
+This popup's session stays with its agent, to be resumed later."
+  (let ((this (current-buffer)))
+    (alcove--check-idle)
+    (alcove-frame-replace this other (with-current-buffer other (alcove--frame-title)))
+    (with-current-buffer other
+      (setq alcove--origin-frame (buffer-local-value 'alcove--origin-frame this)))
+    (kill-buffer this)
+    (alcove--show other)))
 
 (defun alcove--check-idle ()
   "Signal if this popup's agent is working."

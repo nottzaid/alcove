@@ -593,6 +593,43 @@ says you interrupted shows as stopped, not as something you wrote."
       (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
       (delete-directory dir t))))
 
+(defun alcove-test--resume-into (here other)
+  "From the popup HERE, resume the session that the popup OTHER has open.
+OTHER stands for a second popup of the same project, as 0.4 left behind."
+  (with-current-buffer here (alcove-resume))
+  (let ((id (with-current-buffer (alcove-test--list)
+              (cadr (nth (alcove-list--index) alcove-list--choices)))))
+    (with-current-buffer other (setq alcove--session id))
+    (puthash id other alcove--sessions)
+    (alcove-test--choose)))
+
+(ert-deftest alcove-resume-moves-the-popup-that-has-the-session ()
+  "Choosing a session that another popup has open puts that popup in this
+one's place and closes this one, so one popup is left."
+  (let* ((dir (alcove-test--project))
+         (alcove-agents (list (alcove-test--fake 'claude "claude-load" dir)))
+         (alcove-default-agent 'claude)
+         (alcove-notify nil)
+         (alcove--connections nil)
+         (alcove--last-agent nil)
+         (alcove--sessions (make-hash-table :test #'equal)))
+    (unwind-protect
+        (let* ((here (let ((default-directory (file-name-as-directory dir)))
+                       (alcove)
+                       (current-buffer)))
+               (window (get-buffer-window here t))
+               (other (alcove--create 'claude dir)))
+          (alcove-test--wait (lambda () (with-current-buffer here
+                                         (memq alcove--state '(failed ready))))
+                            "the popup")
+          (alcove-test--resume-into here other)
+          (should-not (buffer-live-p here))
+          (should (equal (alcove--popups) (list other)))
+          (should (eq (window-buffer window) other)))
+      (dolist (buffer (alcove--popups)) (kill-buffer buffer))
+      (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
+      (delete-directory dir t))))
+
 (ert-deftest alcove-resume-leaves-no-popup-when-it-cant ()
   "A popup opened only to list sessions goes away when there are none to
 list: the agent can't list them, or none were made in this project."

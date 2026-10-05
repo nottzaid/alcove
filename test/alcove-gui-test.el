@@ -104,6 +104,39 @@ and gives the frame back to the popup as it was."
       (should (eq (window-buffer (frame-root-window frame)) popup))
       (should (equal (with-current-buffer popup (alcove--prompt-text)) "half a prompt")))))
 
+(ert-deftest alcove-gui-resume-moves-the-popup-that-has-the-session ()
+  "When another popup has the chosen session open, it moves into this
+popup's frame, its own frame goes, and no second frame stays up."
+  (skip-unless (display-graphic-p))
+  (let* ((dir (alcove-test--project))
+         (alcove-agents (list (alcove-test--fake 'claude "claude-load" dir)))
+         (alcove-default-agent 'claude)
+         (alcove-notify nil)
+         (alcove--connections nil)
+         (alcove--last-agent nil)
+         (alcove--sessions (make-hash-table :test #'equal)))
+    (unwind-protect
+        (let* ((here (let ((default-directory (file-name-as-directory dir)))
+                       (alcove)
+                       (current-buffer)))
+               (frame (alcove-frame-of here))
+               (other (alcove--create 'claude dir)))
+          (alcove-test--wait (lambda () (with-current-buffer here
+                                         (memq alcove--state '(failed ready))))
+                            "the popup")
+          (alcove--show other)
+          (let ((other-frame (alcove-frame-of other)))
+            (alcove--show here)
+            (alcove-test--resume-into here other)
+            (should-not (frame-live-p other-frame)))
+          (should-not (buffer-live-p here))
+          (should (eq (alcove-frame-of other) frame))
+          (should (eq (window-buffer (frame-root-window frame)) other))
+          (should (eq (selected-frame) frame)))
+      (dolist (buffer (alcove--popups)) (kill-buffer buffer))
+      (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
+      (delete-directory dir t))))
+
 (defun alcove-gui-run ()
   "Run these tests, print the results and exit with their status."
   (let ((stats (ert-run-tests-batch "\\`alcove-gui-")))
