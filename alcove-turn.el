@@ -40,7 +40,7 @@
 ;;;; Faces
 
 (defface alcove-prompt-bar '((t :inherit font-lock-keyword-face))
-  "The bar beside your prompt."
+  "The bar beside your prompt; its foreground is the bar's colour."
   :group 'alcove)
 
 (defface alcove-placeholder '((t :inherit shadow :slant italic))
