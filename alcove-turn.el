@@ -87,6 +87,13 @@
   "The line saying what the agent did."
   :group 'alcove)
 
+(defface alcove-file-link '((t :underline t))
+  "A file name that opens the file when clicked."
+  :group 'alcove)
+
+(defvar alcove-turn-file-map (make-sparse-keymap)
+  "Keymap on file names in a turn's summary; alcove.el binds it.")
+
 (defface alcove-code '((t :inherit font-lock-constant-face))
   "Inline code in an answer."
   :group 'alcove)
@@ -461,8 +468,7 @@ Paths under ROOT are shortened."
 Return nil when there is nothing worth saying, as when it failed at once."
   (let* ((tools (cl-remove-if-not (lambda (b) (eq (alcove-turn-block-kind b) 'tool))
                                   (alcove-turn-blocks turn)))
-         (files (mapcar (lambda (f) (alcove-turn--relative f root))
-                        (alcove-turn-edited-files turn)))
+         (files (alcove-turn-edited-files turn))
          (commands (cl-count "execute" tools :key #'alcove-turn-block-tool-kind :test #'equal))
          (failed (cl-count "failed" tools :key #'alcove-turn-block-status :test #'equal))
          (stop (alcove-turn-stop-reason turn))
@@ -470,7 +476,11 @@ Return nil when there is nothing worth saying, as when it failed at once."
           (delq nil
                 (list
                  (cond ((null files) nil)
-                       ((<= (length files) 2) (concat "edited " (string-join files ", ")))
+                       ((<= (length files) 2)
+                        (concat "edited "
+                                (mapconcat (lambda (file)
+                                             (alcove-turn--file-link file root))
+                                           files ", ")))
                        (t (format "edited %d files" (length files))))
                  (and (> commands 0)
                       (format "ran %d command%s" commands (if (= commands 1) "" "s")))
@@ -490,9 +500,19 @@ Return nil when there is nothing worth saying, as when it failed at once."
                       ((equal stop "cancelled") (alcove-turn-glyph 'cancelled))
                       (t (propertize (alcove-turn-glyph 'done) 'face 'alcove-done)))))
     (unless (or (null parts) (and (alcove-turn-error turn) (null work)))
-      (concat glyph " "
-              (propertize (string-join parts (concat " " (alcove-turn-glyph 'dot) " "))
-                          'face 'alcove-summary)))))
+      (let ((text (string-join parts (concat " " (alcove-turn-glyph 'dot) " "))))
+        ;; Appended, so the faces of failures and file names show through.
+        (add-face-text-property 0 (length text) 'alcove-summary t text)
+        (concat glyph " " text)))))
+
+(defun alcove-turn--file-link (file root)
+  "Return FILE, shortened under ROOT, as a link that opens it."
+  (propertize (alcove-turn--relative file root)
+              'face 'alcove-file-link
+              'alcove-file file
+              'mouse-face 'highlight
+              'help-echo "Click or press RET to open this file"
+              'keymap alcove-turn-file-map))
 
 ;;;; Markdown
 
