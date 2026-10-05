@@ -141,18 +141,20 @@ To add an agent, give its ACP command:
 ### Float the popup in a tiling window manager
 
 The title of a popup frame is `alcove · PROJECT`. Make a rule that floats
-windows whose title starts with `alcove`.
+Emacs windows with that title. Hyprland matches the full title, so the
+pattern must end with `.*`.
 
 Hyprland, Lua configuration:
 
 ```lua
-hl.window_rule({ match = { title = "^alcove" }, float = true, center = true })
+hl.window_rule({ match = { class = "[Ee]macs", title = "alcove · .*" },
+                 float = true, center = true })
 ```
 
 Hyprland, hyprlang configuration:
 
 ```conf
-windowrule = float on, center on, match:title ^alcove
+windowrule = float on, center on, match:class [Ee]macs, match:title alcove · .*
 ```
 
 Sway and i3:
