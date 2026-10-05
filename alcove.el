@@ -165,7 +165,10 @@ NUMBERED keys the choices by digit instead of by letter."
                   (apply #'concat (cl-mapcar (lambda (key choice)
                                                (alcove--menu-row key choice width radio current))
                                              keys choices))
-                  (and note (concat "  " (propertize note 'face 'alcove-summary) "\n"))
+                  (and note (let ((note (copy-sequence note)))
+                              ;; Appended, so keys in the note keep their keycaps.
+                              (add-face-text-property 0 (length note) 'alcove-summary t note)
+                              (concat "  " note "\n")))
                   (propertize (format "  press a key %s C-g cancels " (alcove-turn-glyph 'dot))
                               'face 'alcove-summary)))
          ;; Room for the whole menu, even in a small popup frame.
@@ -288,6 +291,7 @@ One of `starting', `loading', `reviving', `ready' or `failed'.")
 (defvar-local alcove--problem nil "Why the session failed, as text.")
 (defvar-local alcove--options nil "The session's configuration options.")
 (defvar-local alcove--usage nil "The latest usage report from the agent.")
+(defvar-local alcove--context-warned nil "Non-nil once you were told the context is nearly full.")
 (defvar-local alcove--turn nil "The current or most recent turn.")
 (defvar-local alcove--queued nil "Prompt text waiting for the session to be ready.")
 (defvar-local alcove--history nil "Turns replayed while loading a session, newest first.")
@@ -395,7 +399,8 @@ ON-ERROR is called with a description if that fails."
   (when (eq (alist-get agent alcove--connections) conn)
     (setf (alist-get agent alcove--connections nil t) nil))
   (let* ((detail (alcove-acp-stderr-tail conn 3))
-         (problem (concat (format "%s stopped (%s)" (alcove--agent-name agent) why)
+         (problem (concat (format "%s stopped (%s). Send again to restart it."
+                                  (alcove--agent-name agent) why)
                           (if (and detail (not (string-empty-p detail)))
                               (concat "\n" detail) ""))))
     (alcove--release agent nil problem)
@@ -462,22 +467,49 @@ ACP announces many capabilities as empty objects, which count."
 
 ;;;; The prompt
 
+(defun alcove--key-hints (pairs)
+  "Return PAIRS of (KEY . WHAT) as a line of key hints."
+  (mapconcat (lambda (pair)
+               (concat (propertize (car pair) 'face 'alcove-key)
+                       (propertize (concat " " (cdr pair)) 'face 'alcove-placeholder)))
+             pairs
+             (propertize (concat " " (alcove-turn-glyph 'dot) " ") 'face 'alcove-placeholder)))
+
 (defun alcove--placeholder-text ()
   "Return the hint shown in an empty prompt.
-It says how to send and close, and which keys change the session."
-  (let ((send (if (bound-and-true-p evil-local-mode) ":w" "C-c C-c"))
-        (close (if (bound-and-true-p evil-local-mode) ":q" "C-c C-k"))
-        (dot (concat " " (alcove-turn-glyph 'dot) " ")))
-    (concat (propertize (format "Ask %s" (alcove--agent-name alcove--agent))
-                        'face 'alcove-placeholder 'cursor t)
-            (propertize (format "   %s sends%s%s closes" send dot close)
-                        'face 'alcove-placeholder)
-            "\n" (alcove--prompt-bar)
-            (mapconcat (lambda (pair)
-                         (concat (propertize (car pair) 'face 'alcove-key)
-                                 (propertize (concat " " (cdr pair)) 'face 'alcove-placeholder)))
-                       '(("C-c C-m" . "model") ("C-c C-e" . "effort") ("C-c C-o" . "options"))
-                       (propertize dot 'face 'alcove-placeholder)))))
+Before the first prompt it says how to ask and which keys change the
+session; after an answer, how to follow up or start over.  When the
+session couldn't be opened, it says why and how to retry."
+  (let* ((evil (bound-and-true-p evil-local-mode))
+         (send (if evil ":w" "C-c C-c"))
+         (dot (concat " " (alcove-turn-glyph 'dot) " "))
+         (name (alcove--agent-name alcove--agent))
+         (failed (and (eq alcove--state 'failed) alcove--problem (null alcove--turn)))
+         (answered (and alcove--turn (alcove-turn-finished alcove--turn))))
+    (concat
+     (if failed
+         ;; Each line of the reason beside its own bar, which keeps its
+         ;; face; long lines wrap under the text, not under the bar.
+         (let ((lines (split-string (concat (alcove-turn-glyph 'failed) " " alcove--problem)
+                                    "\n")))
+           (concat (propertize (car lines) 'face 'alcove-failed 'cursor t
+                               'wrap-prefix (alcove--prompt-bar))
+                   (mapconcat (lambda (line)
+                                (concat "\n" (alcove--prompt-bar)
+                                        (propertize line 'face 'alcove-failed
+                                                    'wrap-prefix (alcove--prompt-bar))))
+                              (cdr lines) "")))
+       (concat (propertize (format (if answered "Follow up with %s" "Ask %s") name)
+                           'face 'alcove-placeholder 'cursor t)
+               (propertize (format "   %s sends%s%s hides" send dot (if evil ":q" "C-c C-k"))
+                           'face 'alcove-placeholder)))
+     "\n" (alcove--prompt-bar)
+     (alcove--key-hints
+      (cond (failed `((,send . "retries") ("C-c ?" . "all keys")))
+            (answered '(("C-c C-n" . "new session") ("C-c C-m" . "model")
+                        ("C-c ?" . "all keys")))
+            (t '(("C-c C-m" . "model") ("C-c C-e" . "effort") ("C-c C-o" . "options")
+                 ("C-c ?" . "all keys"))))))))
 
 (defun alcove--prompt-bar ()
   "Return the bar drawn beside your prompt.
@@ -595,6 +627,7 @@ Create one, or resume SESSION-ID quietly when given."
   (let ((buffer (current-buffer)))
     (setq alcove--state (if session-id 'reviving 'starting)
           alcove--problem nil)
+    (alcove--update-placeholder)
     (alcove--tick-soon)
     (alcove--connect
      alcove--agent
@@ -643,6 +676,7 @@ SESSION-ID names a session that was resumed rather than created."
          (if session-id nil (alcove--wanted-options))
          (lambda ()
            (setq alcove--state 'ready)
+           (alcove--update-placeholder)
            (force-mode-line-update)
            (alcove--flush)))))))
 
@@ -680,6 +714,7 @@ Options can depend on each other, so they are set one at a time."
           (alcove--finish-turn nil alcove--problem)
         (message "alcove: %s" alcove--problem))
       (setq alcove--queued nil)
+      (alcove--update-placeholder)
       (force-mode-line-update))))
 
 (defun alcove--explain (problem)
@@ -980,11 +1015,16 @@ Return the files of modified buffers that were left alone."
                            (if (alcove-turn-error turn) "failed" "finished")
                            (file-name-nondirectory alcove--root))))
       (if (and alcove-notify (require 'notifications nil t))
-          (ignore-errors
-            (notifications-notify :title summary
-                                  :body (truncate-string-to-width
-                                         (alcove-turn-answer turn) 200 nil nil "…")
-                                  :app-name "Emacs"))
+          (let ((buffer (current-buffer)))
+            (ignore-errors
+              (notifications-notify
+               :title summary
+               :body (truncate-string-to-width (alcove-turn-answer turn) 200 nil nil "…")
+               :app-name "Emacs"
+               ;; Clicking the notification brings the popup back.
+               :actions '("default" "Show")
+               :on-action (lambda (_id _key)
+                            (when (buffer-live-p buffer) (alcove--show buffer))))))
         (message "%s" summary)))))
 
 ;;;; Hearing from agents
@@ -1012,6 +1052,11 @@ Return the files of modified buffers that were left alone."
      (force-mode-line-update))
     ("usage_update"
      (setq alcove--usage update)
+     (let ((share (alcove--context-share)))
+       (when (and share (>= share 80) (not alcove--context-warned))
+         (setq alcove--context-warned t)
+         (message "%s has used %d%% of this session's context; %s starts a new session"
+                  (alcove--agent-name alcove--agent) share (alcove--key-text 'alcove-new-session))))
      (force-mode-line-update))
     ((or "available_commands_update" "session_info_update") nil)
     (_
@@ -1269,7 +1314,9 @@ The most recent comes first, and RET on an empty prompt picks it."
       (propertize (concat (alcove-turn-glyph 'request) " needs your answer") 'face 'alcove-request))
      ((alcove--busy-p)
       (concat (propertize (alcove-turn-spinner) 'face 'alcove-running) " "
-              (propertize (format "working %s" (alcove-turn--duration alcove--turn))
+              (propertize (format "working %s %s %s stops"
+                                  (alcove-turn--duration alcove--turn) (alcove-turn-glyph 'dot)
+                                  (alcove--key-text 'alcove-cancel))
                           'face 'alcove-summary)))
      ((eq alcove--state 'starting)
       (concat (propertize (alcove-turn-spinner) 'face 'alcove-running) " "
@@ -1281,18 +1328,23 @@ The most recent comes first, and RET on an empty prompt picks it."
       (propertize (concat (alcove-turn-glyph 'failed) " couldn't start") 'face 'alcove-failed))
      (t (alcove--usage-text)))))
 
+(defun alcove--context-share ()
+  "Return the percentage of the context window the session uses, or nil."
+  (let ((used (plist-get alcove--usage :used))
+        (size (plist-get alcove--usage :size)))
+    (and (numberp used) (numberp size) (> size 0)
+         (round (* 100.0 (/ (float used) size))))))
+
 (defun alcove--usage-text ()
-  "Return how much of the context window the session uses, and its cost."
-  (let* ((used (plist-get alcove--usage :used))
-         (size (plist-get alcove--usage :size))
-         (cost (plist-get (plist-get alcove--usage :cost) :amount)))
-    (propertize
-     (string-join
-      (delq nil (list (and (numberp used) (numberp size) (> size 0)
-                           (format "%d%% of context" (round (* 100.0 (/ (float used) size)))))
-                      (and (numberp cost) (> cost 0) (format "$%.2f" cost))))
-      "  ")
-     'face 'alcove-summary)))
+  "Return how much of the context window the session uses, and its cost.
+From 80% the share stands out, as the agent will soon have to forget."
+  (let ((share (alcove--context-share))
+        (cost (plist-get (plist-get alcove--usage :cost) :amount)))
+    (concat
+     (and share (propertize (format "%d%% of context" share)
+                            'face (if (>= share 80) 'alcove-request 'alcove-summary)))
+     (and (numberp cost) (> cost 0)
+          (propertize (format "  $%.2f" cost) 'face 'alcove-summary)))))
 
 (defun alcove--mode-line-button (text command help)
   "Return TEXT for the mode line, running COMMAND on a click; HELP explains it."
@@ -1375,7 +1427,8 @@ Each run of text keeps its properties."
   "C-c C-o" #'alcove-set-option
   "C-c C-n" #'alcove-new-session
   "C-c C-r" #'alcove-resume
-  "C-c C-x" #'alcove-clear-context)
+  "C-c C-x" #'alcove-clear-context
+  "C-c ?" #'alcove-keys)
 
 (keymap-set alcove-turn-file-map "<mouse-1>" #'alcove-visit-file)
 (keymap-set alcove-turn-file-map "RET" #'alcove-visit-file)
@@ -1499,7 +1552,12 @@ With a prefix argument CHOOSE-AGENT, ask which agent's sessions to list."
 (defun alcove-dismiss ()
   "Put the popup away; the agent keeps working."
   (interactive nil alcove-mode)
-  (alcove-frame-hide (alcove--popup-buffer)))
+  (let ((busy (alcove--busy-p))
+        (name (alcove--agent-name alcove--agent)))
+    (alcove-frame-hide (alcove--popup-buffer))
+    (when busy
+      (message "%s keeps working; %s brings the popup back" name
+               (substitute-command-keys "\\<global-map>\\[alcove-toggle]")))))
 
 (defun alcove-send-and-dismiss ()
   "Send the prompt and put the popup away."
@@ -1532,7 +1590,8 @@ With a prefix argument CHOOSE-AGENT, ask which agent to use."
       (setq alcove--agent (alcove--read-agent)
             alcove--last-agent alcove--agent
             alcove--conn nil))
-    (setq alcove--session nil alcove--turn nil alcove--options nil alcove--usage nil)
+    (setq alcove--session nil alcove--turn nil alcove--options nil alcove--usage nil
+          alcove--context-warned nil)
     (erase-buffer)
     (alcove--compose)
     (alcove--open-session)))
@@ -1555,7 +1614,7 @@ With a prefix argument CHOOSE-AGENT, ask which agent to use."
                            (mapcar (lambda (o)
                                      (list (alcove--capitalized (plist-get o :name))
                                            (plist-get o :value)
-                                           (plist-get o :description)))
+                                           (alcove--value-note o)))
                                    (plist-get option :options))
                            (plist-get option :currentValue)
                            (if models "models" "choices")
@@ -1564,8 +1623,25 @@ With a prefix argument CHOOSE-AGENT, ask which agent to use."
     (alcove--set-option-value
      id value
      (lambda ()
-       (message "%s: %s" name
-                (alcove--value-name (or (alcove--option id) option)))))))
+       (let ((chosen (alcove--value-name (or (alcove--option id) option)))
+             (effort (alcove--option "thought_level")))
+         (if (equal (plist-get option :category) "model")
+             ;; A model may or may not reason; say which, so the effort
+             ;; setting appearing or vanishing is no surprise.
+             (message "%s: %s %s %s" name chosen (alcove-turn-glyph 'dot)
+                      (if effort
+                          (format "%s effort (%s changes it)" (alcove--value-name effort)
+                                  (alcove--key-text 'alcove-select-effort))
+                        "no effort setting"))
+           (message "%s: %s" name chosen)))))))
+
+(defun alcove--value-note (value)
+  "Return the note for the option VALUE: its description, and if it is free."
+  (let ((free (and (string-match-p "\\bfree\\b" (format "%s" (plist-get value :value)))
+                   ;; No need to say so when the name already does.
+                   (not (string-match-p "\\bfree\\b" (format "%s" (plist-get value :name)))))))
+    (when-let* ((notes (delq nil (list (plist-get value :description) (and free "free")))))
+      (string-join notes (concat " " (alcove-turn-glyph 'dot) " ")))))
 
 (defun alcove--require-session ()
   "Signal unless this popup's session is open."
@@ -1591,6 +1667,35 @@ With a prefix argument CHOOSE-AGENT, ask which agent to use."
 do; choose one with C-c C-m"
                    (alcove--agent-name alcove--agent)
                    (or (alcove--option-label "model") "this model")))))
+
+(defun alcove--key-text (command)
+  "Return the popup's key for COMMAND, as people read it."
+  (if-let* ((keys (where-is-internal command alcove-mode-map t)))
+      ;; Emacs writes C-m as RET, which hides the mnemonic.
+      (string-replace "C-c RET" "C-c C-m" (key-description keys))
+    ""))
+
+(defun alcove-keys ()
+  "Show what you can do in the popup, and do the one whose key you press."
+  (interactive nil alcove-mode)
+  (let ((actions
+         (delq nil
+               (list '("Model" alcove-select-model)
+                     '("Effort" alcove-select-effort)
+                     '("Options" alcove-set-option)
+                     '("New session" alcove-new-session)
+                     '("Resume a session" alcove-resume)
+                     (and alcove--context '("Drop the attached regions" alcove-clear-context))
+                     (list (if (alcove--busy-p) "Stop the agent" "Hide the popup")
+                           'alcove-cancel)))))
+    (call-interactively
+     (alcove--menu "Keys"
+                  (mapcar (lambda (action)
+                            (list (car action) (cadr action) (alcove--key-text (cadr action))))
+                          actions)
+                  nil
+                  (format "Select a region before %s to send it with the next prompt."
+                          (substitute-command-keys "\\<global-map>\\[alcove]"))))))
 
 (defun alcove-set-option ()
   "Change one of the session's options, such as its mode or reasoning effort."

@@ -433,6 +433,135 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
         (dolist (text '("C-c C-m model" "C-c C-e effort" "C-c C-o options" "Ask OpenCode"))
           (should (string-search text hint)))))))
 
+;;;; Hints
+
+(defun alcove-test--hint ()
+  "Return the hint in the empty prompt, without properties."
+  (substring-no-properties (overlay-get alcove--placeholder 'after-string)))
+
+(defun alcove-test--last-message ()
+  "Return the last line logged in *Messages*."
+  (with-current-buffer "*Messages*"
+    (save-excursion
+      (goto-char (point-max))
+      (string-trim (buffer-substring-no-properties (line-beginning-position 0) (point-max))))))
+
+(ert-deftest alcove-hint-fits-the-moment ()
+  "The empty prompt invites a first question, then a follow-up or a new session."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (should (string-search "Ask OpenCode" (alcove-test--hint)))
+      (should (string-search "C-c ? all keys" (alcove-test--hint)))
+      (alcove-test--send (nth 0 alcove-test--prompts))
+      (alcove-test--finish)
+      (should (string-search "Follow up with OpenCode" (alcove-test--hint)))
+      (should (string-search "C-c C-n new session" (alcove-test--hint))))))
+
+(ert-deftest alcove-hint-keeps-the-reason-a-session-failed ()
+  "When the agent won't start, the empty prompt says why and how to retry."
+  (let* ((dir (alcove-test--project))
+         (alcove-agents '((codex :name "Codex"
+                                :command ("sh" "-c" "echo 'Error: no credentials' >&2; exit 1"))))
+         (alcove-default-agent 'codex)
+         (alcove--connections nil)
+         (alcove--sessions (make-hash-table :test #'equal)))
+    (unwind-protect
+        (with-current-buffer (let ((default-directory (file-name-as-directory dir)))
+                               (alcove)
+                               (current-buffer))
+          (alcove-test--wait (lambda () (eq alcove--state 'failed)) "the failure")
+          (should (string-search "Codex stopped" (alcove-test--hint)))
+          (should (string-search "Error: no credentials" (alcove-test--hint)))
+          (should (string-search "C-c C-c retries" (alcove-test--hint))))
+      (mapc #'kill-buffer (alcove--popups))
+      (delete-directory dir t))))
+
+(ert-deftest alcove-keys-menu-lists-and-runs-the-keys ()
+  "C-c ? lists what you can do, with each key, and does what you pick."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (let (shown ran)
+        (cl-letf (((symbol-function 'read-char-choice)
+                   (lambda (prompt _keys &rest _)
+                     (setq shown (substring-no-properties prompt))
+                     (alcove-test--key-for "Hide the popup" shown)))
+                  ((symbol-function 'alcove-cancel) (lambda () (interactive) (setq ran t))))
+          (alcove-keys))
+        (dolist (text '("Model" "C-c C-m" "Effort" "C-c C-e" "New session" "C-c C-n"
+                        "Resume a session" "Hide the popup" "C-c C-k"
+                        "Select a region before"))
+          (should (string-search text shown)))
+        (should ran)))))
+
+(ert-deftest alcove-says-how-to-stop-and-that-hidden-work-goes-on ()
+  "While working, the mode line says how to stop; hiding says it continues."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (alcove-test--send (nth 0 alcove-test--prompts))
+      (alcove-test--finish)
+      (alcove-test--send (nth 1 alcove-test--prompts))
+      (alcove-test--request)
+      (alcove-answer "o")
+      (setq alcove--queued "next")
+      (should (string-search "C-c C-k stops" (substring-no-properties (alcove--mode-line-status))))
+      (alcove-dismiss)
+      (should (string-search "OpenCode keeps working" (alcove-test--last-message)))
+      (setq alcove--queued nil)
+      (alcove-test--finish))))
+
+(ert-deftest alcove-summary-links-edited-files ()
+  "Files named in the summary open, in the frame the popup came from."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (alcove-test--send (nth 0 alcove-test--prompts))
+      (alcove-test--finish)
+      (alcove-test--send (nth 1 alcove-test--prompts))
+      (alcove-test--request)
+      (alcove-answer "o")
+      (alcove-test--finish)
+      (goto-char (point-min))
+      (search-forward "edited notes.txt")
+      (goto-char (match-end 0))
+      (backward-char 2)
+      (should (equal (get-text-property (point) 'alcove-file)
+                     (expand-file-name "notes.txt" dir)))
+      (should (eq (lookup-key (get-text-property (point) 'keymap) (kbd "RET")) #'alcove-visit-file))
+      (let ((popup (current-buffer)))
+        (alcove-visit-file)
+        (should (equal buffer-file-name (expand-file-name "notes.txt" dir)))
+        (kill-buffer)
+        (set-buffer popup)))))
+
+(ert-deftest alcove-warns-once-when-the-context-is-nearly-full ()
+  "At 80% of the context window, alcove says so once and suggests a new session."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (alcove--update '(:sessionUpdate "usage_update" :used 170000 :size 200000))
+      (should (string-search "85% of this session" (alcove-test--last-message)))
+      (should (string-search "C-c C-n starts a new session" (alcove-test--last-message)))
+      (message "something else")
+      (alcove--update '(:sessionUpdate "usage_update" :used 180000 :size 200000))
+      (should (equal (alcove-test--last-message) "something else"))
+      (should (eq (get-text-property 0 'face (alcove--usage-text)) 'alcove-request)))))
+
+(ert-deftest alcove-marks-free-models-and-says-what-a-model-means-for-effort ()
+  "Free models are marked; after a model change, alcove says if it has effort."
+  (should (equal (alcove--value-note '(:name "Nex N2.5 Pro" :value "nex-agi/nex-n2.5-pro:free"))
+                 "free"))
+  (should (equal (alcove--value-note '(:name "Space Bunny" :value "opencode/space-bunny-free"))
+                 "free"))
+  (should-not (alcove--value-note '(:name "Space Bunny Free" :value "opencode/space-bunny-free")))
+  (should-not (alcove--value-note '(:name "Big Pickle" :value "opencode/big-pickle")))
+  (should (equal (alcove--value-note '(:name "Plan" :value "plan" :description "Plans only"))
+                 "Plans only"))
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (cl-letf (((symbol-function 'alcove--pick) (lambda (&rest _) "opencode/big-pickle")))
+        (alcove-select-model))
+      (alcove-test--wait (lambda () (string-prefix-p "Model:" (alcove-test--last-message)))
+                        "the confirmation")
+      (should (equal (alcove-test--last-message) "Model: Big Pickle · no effort setting")))))
+
 ;;;; The transport
 
 (ert-deftest alcove-acp-reassembles-split-lines ()
@@ -478,7 +607,7 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
                                (current-buffer))
           (alcove-test--wait (lambda () (eq alcove--state 'failed)) "the failure")
           (should (equal alcove--problem
-                         "Codex stopped (exited abnormally with code 1)\nError: no credentials"))
+                         "Codex stopped (exited abnormally with code 1). Send again to restart it.\nError: no credentials"))
           (should (string-search "couldn't start" (alcove--mode-line))))
       (mapc #'kill-buffer (alcove--popups))
       (delete-directory dir t))))
