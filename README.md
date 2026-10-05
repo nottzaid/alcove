@@ -39,10 +39,15 @@ find a program, add its directory:
 
 ```elisp
 (use-package alcove
-  :vc (:url "https://github.com/nottzaid/alcove")
+  :vc (:url "https://github.com/nottzaid/alcove" :rev :newest)
   :bind (("C-c o" . alcove)
-         ("C-c h" . alcove-toggle)))
+         ("C-c h" . alcove-toggle)
+         ("C-c r" . alcove-resume)))
 ```
+
+`:rev :newest` installs the newest commit. Without it, `package-vc` installs
+the last commit that changed the version. To update, type
+`M-x package-vc-upgrade RET alcove`.
 
 Or clone the repository, add it to `load-path` and `(require 'alcove)`.
 
