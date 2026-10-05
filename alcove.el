@@ -462,13 +462,21 @@ ACP announces many capabilities as empty objects, which count."
 ;;;; The prompt
 
 (defun alcove--placeholder-text ()
-  "Return the hint shown in an empty prompt."
+  "Return the hint shown in an empty prompt.
+It says how to send and close, and which keys change the session."
   (let ((send (if (bound-and-true-p evil-local-mode) ":w" "C-c C-c"))
-        (close (if (bound-and-true-p evil-local-mode) ":q" "C-c C-k")))
+        (close (if (bound-and-true-p evil-local-mode) ":q" "C-c C-k"))
+        (dot (concat " " (alcove-turn-glyph 'dot) " ")))
     (concat (propertize (format "Ask %s" (alcove--agent-name alcove--agent))
                         'face 'alcove-placeholder 'cursor t)
-            (propertize (format "   %s sends · %s closes" send close)
-                        'face 'alcove-placeholder))))
+            (propertize (format "   %s sends%s%s closes" send dot close)
+                        'face 'alcove-placeholder)
+            "\n" (alcove--prompt-bar)
+            (mapconcat (lambda (pair)
+                         (concat (propertize (car pair) 'face 'alcove-key)
+                                 (propertize (concat " " (cdr pair)) 'face 'alcove-placeholder)))
+                       '(("C-c C-m" . "model") ("C-c C-e" . "effort") ("C-c C-o" . "options"))
+                       (propertize dot 'face 'alcove-placeholder)))))
 
 (defun alcove--prompt-bar ()
   "Return the bar drawn beside your prompt.
@@ -1272,13 +1280,30 @@ The most recent comes first, and RET on an empty prompt picks it."
       "  ")
      'face 'alcove-summary)))
 
+(defun alcove--mode-line-button (text command help)
+  "Return TEXT for the mode line, running COMMAND on a click; HELP explains it."
+  (propertize (truncate-string-to-width text 28 nil nil (alcove-turn-glyph 'more))
+              'mouse-face 'mode-line-highlight
+              'help-echo help
+              'local-map (make-mode-line-mouse-map 'mouse-1 command)))
+
 (defun alcove--mode-line ()
-  "Return the popup's mode line."
-  (let* ((parts (delq nil (list (alcove--option-label "model") (alcove--option-label "mode"))))
+  "Return the popup's mode line.
+The model, effort and mode it names can be clicked to change them."
+  (let* ((model (alcove--option-label "model"))
+         (effort (alcove--option-label "thought_level"))
+         (mode (alcove--option-label "mode"))
+         (parts
+          (delq nil
+                (list (and model (alcove--mode-line-button
+                                  model #'alcove-select-model "mouse-1: choose the model"))
+                      (and effort (alcove--mode-line-button
+                                   (concat effort " effort") #'alcove-select-effort
+                                   "mouse-1: choose the reasoning effort"))
+                      (and mode (alcove--mode-line-button
+                                 mode #'alcove-set-option "mouse-1: change an option")))))
          (left (concat " " (propertize (alcove--agent-name alcove--agent) 'face 'alcove-mode-line-agent)
-                       (mapconcat (lambda (part)
-                                    (concat " " (alcove-turn-glyph 'dot) " "
-                                            (truncate-string-to-width part 28 nil nil "…")))
+                       (mapconcat (lambda (part) (concat " " (alcove-turn-glyph 'dot) " " part))
                                   parts "")))
          (right (alcove--mode-line-status)))
     (concat (alcove--mode-line-escape left)
@@ -1287,12 +1312,13 @@ The most recent comes first, and RET on an empty prompt picks it."
 
 (defun alcove--mode-line-escape (string)
   "Escape the % signs in STRING, which the mode line reads as directives.
-Each run of text keeps its face."
+Each run of text keeps its properties."
   (let ((pos 0) (runs nil))
     (while (< pos (length string))
-      (let ((next (next-single-property-change pos 'face string (length string))))
-        (push (propertize (string-replace "%" "%%" (substring-no-properties string pos next))
-                          'face (get-text-property pos 'face string))
+      (let ((next (or (next-property-change pos string) (length string))))
+        (push (apply #'propertize
+                     (string-replace "%" "%%" (substring-no-properties string pos next))
+                     (text-properties-at pos string))
               runs)
         (setq pos next)))
     (apply #'concat (nreverse runs))))
@@ -1331,6 +1357,7 @@ Each run of text keeps its face."
   "C-c C-c" #'alcove-send
   "C-c C-k" #'alcove-cancel
   "C-c C-m" #'alcove-select-model
+  "C-c C-e" #'alcove-select-effort
   "C-c C-o" #'alcove-set-option
   "C-c C-n" #'alcove-new-session
   "C-c C-r" #'alcove-resume
@@ -1534,6 +1561,18 @@ With a prefix argument CHOOSE-AGENT, ask which agent to use."
   (alcove--choose-value (or (alcove--option "model")
                            (user-error "%s doesn't offer a choice of model"
                                        (alcove--agent-name alcove--agent)))))
+
+(defun alcove-select-effort ()
+  "Choose how hard the model reasons, when the model offers a choice."
+  (interactive nil alcove-mode)
+  (alcove--require-session)
+  (alcove--choose-value
+   (or (alcove--option "thought_level")
+       ;; Spelled out: Emacs would write C-c C-m as "C-c RET".
+       (user-error "%s offers no reasoning effort with %s.  Models that reason \
+do; choose one with C-c C-m"
+                   (alcove--agent-name alcove--agent)
+                   (or (alcove--option-label "model") "this model")))))
 
 (defun alcove-set-option ()
   "Change one of the session's options, such as its mode or reasoning effort."
