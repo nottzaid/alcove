@@ -37,6 +37,13 @@
   :type 'natnum
   :group 'alcove)
 
+(defcustom alcove-output-lines 12
+  "How many lines of a tool's output the full history shows at first.
+The rest opens when you press RET on, or click, the line saying how
+many more there are."
+  :type 'natnum
+  :group 'alcove)
+
 ;;;; Faces
 
 (defface alcove-prompt-bar '((t :inherit font-lock-keyword-face))
@@ -92,6 +99,10 @@ Its background is the text's, whatever colour the theme gives fringes."
   "The line saying what the agent did."
   :group 'alcove)
 
+(defface alcove-output '((t :inherit shadow))
+  "What a tool printed, in the full history."
+  :group 'alcove)
+
 (defface alcove-choice-row '((t :inherit hl-line))
   "The choice under the cursor."
   :group 'alcove)
@@ -121,7 +132,7 @@ Its background is the text's, whatever colour the theme gives fringes."
   '((done "✓" "+") (failed "✗" "x") (pending "○" "-") (thought "✻" "*")
     (request "?" "?") (cancelled "⊘" "/") (todo "☐" "[ ]") (doing "◐" "[~]")
     (finished "☑" "[x]") (more "…" "...") (bar "▎" "|") (dot "·" "-")
-    (selected "●" "*") (unselected "○" "-"))
+    (selected "●" "*") (unselected "○" "-") (arrow "→" "->"))
   "Glyphs by name, each with an ASCII fallback.")
 
 (defconst alcove-turn--spinner '("◐" "◓" "◑" "◒")
@@ -153,17 +164,20 @@ box-drawing character."
 
 (cl-defstruct (alcove-turn (:constructor alcove-turn-create)
                           (:copier nil))
-  "One prompt and the agent's work on it."
+  "One prompt and the agent's work on it.
+LABEL names the agent and model that answered it."
   prompt blocks
   (started (float-time))
   finished stop-reason error
-  written)
+  written label)
 
 (cl-defstruct (alcove-turn-block (:constructor alcove-turn-block-create)
                                 (:copier nil))
-  "One visible piece of a turn."
+  "One visible piece of a turn.
+A permission request, once answered, becomes a `decision' block whose
+ANSWER is the name of the option chosen."
   kind id chunks title status tool-kind locations content raw-input
-  entries request marker)
+  raw-output entries request answer marker)
 
 (defun alcove-turn--find (turn kind id)
   "Return TURN's block of KIND with ID."
@@ -231,7 +245,8 @@ Return the block whose text changed, or nil if nothing visible did."
     (take :kind alcove-turn-block-tool-kind)
     (take :locations alcove-turn-block-locations)
     (take :content alcove-turn-block-content)
-    (take :rawInput alcove-turn-block-raw-input)))
+    (take :rawInput alcove-turn-block-raw-input)
+    (take :rawOutput alcove-turn-block-raw-output)))
 
 (defun alcove-turn-add-request (turn request)
   "Add the permission REQUEST, a plist from the agent, to TURN."
@@ -301,17 +316,21 @@ Return the block whose text changed, or nil if nothing visible did."
                       'display '(space :align-to right))
           "\n"))
 
-(defun alcove-turn-block-string (block running root width)
+(defun alcove-turn-block-string (block running root width &optional full)
   "Return the text for BLOCK.
 RUNNING is non-nil while the turn is in progress; ROOT shortens paths;
-WIDTH limits one-line summaries."
+WIDTH limits one-line summaries.  FULL shows everything: whole
+thoughts, what each tool was given and printed, and the answers to
+permission requests."
   (pcase (alcove-turn-block-kind block)
     ('message (let ((text (alcove-turn--text block)))
                 (if (string-empty-p text) "" (concat (string-trim-left text "\n+") "\n"))))
-    ('thought (alcove-turn--thought-string block width))
-    ('tool (alcove-turn--tool-string block running root))
+    ('thought (alcove-turn--thought-string block width full))
+    ('tool (concat (alcove-turn--tool-string block running root)
+                   (and full (alcove-turn--tool-detail block root))))
     ('plan (alcove-turn--plan-string block))
     ('request (alcove-turn--request-string block root))
+    ('decision (if full (alcove-turn--decision-string block root) ""))
     (_ "")))
 
 (defun alcove-turn-separator (previous block)
@@ -324,15 +343,18 @@ are set apart by a blank line."
       "\n"
     ""))
 
-(defun alcove-turn--thought-string (block width)
-  "Return the thought BLOCK as configured by `alcove-show-thoughts', within WIDTH."
+(defun alcove-turn--thought-string (block width &optional full)
+  "Return the thought BLOCK as configured by `alcove-show-thoughts', within WIDTH.
+FULL shows all of it whatever the setting."
   (let ((text (string-trim (alcove-turn--text block))))
     (cond
-     ((or (null alcove-show-thoughts) (string-empty-p text)) "")
-     ((eq alcove-show-thoughts 'full)
+     ((string-empty-p text) "")
+     ((or full (eq alcove-show-thoughts 'full))
+      ;; Lines after the first sit under it, whether they wrap or not.
       (concat "  " (propertize (alcove-turn-glyph 'thought) 'face 'alcove-thought) " "
-              (propertize text 'face 'alcove-thought 'wrap-prefix "    ")
+              (propertize text 'face 'alcove-thought 'line-prefix "    " 'wrap-prefix "    ")
               "\n"))
+     ((null alcove-show-thoughts) "")
      (t
       (let ((line (car (last (split-string text "\n+" t "[ \t]+")))))
         (concat "  " (propertize (alcove-turn-glyph 'thought) 'face 'alcove-thought) " "
@@ -367,6 +389,101 @@ RUNNING animates it while the turn is in progress; ROOT shortens paths."
   (concat "  " (alcove-turn--status-glyph (alcove-turn-block-status block) running) " "
           (propertize (alcove-turn--tool-title block root) 'face 'alcove-tool)
           "\n"))
+
+(defun alcove-turn--command (block)
+  "Return the shell command the tool BLOCK ran, if it ran one."
+  (let ((command (plist-get (alcove-turn-block-raw-input block) :command)))
+    (cond ((and (stringp command) (not (string-blank-p command))) command)
+          ((and (or (consp command) (and (vectorp command) (> (length command) 0)))
+                (cl-every #'stringp command))
+           (mapconcat #'shell-quote-argument command " ")))))
+
+(defun alcove-turn--unfence (text)
+  "Return TEXT without a Markdown code fence around all of it."
+  (if (string-match "\\`[ \t]*```[^\n]*\n\\(\\(?:.\\|\n\\)*?\\)\n?[ \t]*```[ \t]*\\'" text)
+      (match-string 1 text)
+    text))
+
+(defun alcove-turn--tool-output (block root)
+  "Return what the tool BLOCK printed or changed, as lines, or nil.
+Agents share output as text, as diffs, or only in their raw report."
+  (let ((lines nil))
+    (dolist (item (alcove-turn-block-content block))
+      (pcase (plist-get item :type)
+        ("content"
+         (when-let* ((text (alcove-turn--chunk-text (plist-get item :content))))
+           (setq lines (append lines (split-string (alcove-turn--unfence (string-trim-right text))
+                                                   "\n")))))
+        ("diff"
+         (setq lines
+               (append lines
+                       (list (propertize (alcove-turn--relative (plist-get item :path) root)
+                                         'face 'alcove-summary))
+                       (mapcar (lambda (line)
+                                 (propertize line 'face (if (string-prefix-p "+" line)
+                                                            'diff-indicator-added
+                                                          'diff-indicator-removed)))
+                               (ignore-errors
+                                 (alcove-turn--diff-lines (plist-get item :oldText)
+                                                         (plist-get item :newText)))))))))
+    (unless lines
+      (let* ((raw (alcove-turn-block-raw-output block))
+             (text (cond ((stringp raw) raw)
+                         ((and (consp raw) (stringp (plist-get raw :output)))
+                          (plist-get raw :output)))))
+        (when (and text (not (string-blank-p text)))
+          (setq lines (split-string (alcove-turn--unfence (string-trim-right text)) "\n")))))
+    lines))
+
+(defvar alcove-turn-fold-map (make-sparse-keymap)
+  "Keymap on the line that opens folded output; alcove.el binds it.")
+
+(defun alcove-turn-fold (lines indent face)
+  "Return LINES, each after INDENT and in FACE, folded after `alcove-output-lines'.
+The line standing for the rest opens it, through `alcove-turn-unfold'."
+  (let* ((format-line (lambda (line)
+                        (concat indent (propertize line 'face (or (get-text-property 0 'face line)
+                                                                  face))
+                                "\n")))
+         (shown (seq-take lines alcove-output-lines))
+         (rest (nthcdr (length shown) lines)))
+    (concat
+     (mapconcat format-line shown "")
+     (when rest
+       (propertize (concat indent
+                           (propertize (format "%s %d more line%s" (alcove-turn-glyph 'more)
+                                               (length rest) (if (cdr rest) "s" ""))
+                                       'face 'alcove-summary)
+                           "\n")
+                   'alcove-fold (mapconcat format-line rest "")
+                   'keymap alcove-turn-fold-map
+                   'mouse-face 'highlight
+                   'help-echo "Click or press RET to show the rest")))))
+
+(defun alcove-turn-unfold (pos)
+  "Replace the folded line at POS with the lines it stands for."
+  (when-let* ((rest (get-text-property pos 'alcove-fold)))
+    (let* ((start (or (previous-single-property-change (1+ pos) 'alcove-fold) (point-min)))
+           (end (or (next-single-property-change pos 'alcove-fold) (point-max)))
+           (read-only (get-text-property start 'read-only))
+           (inhibit-read-only t))
+      (save-excursion
+        (goto-char start)
+        (delete-region start end)
+        (insert rest)
+        (when read-only
+          (add-text-properties start (point)
+                               '(read-only t front-sticky (read-only) rear-nonsticky t)))))))
+
+(defun alcove-turn--tool-detail (block root)
+  "Return what the tool BLOCK was given and what it printed, for the full history."
+  (let ((command (alcove-turn--command block))
+        (output (alcove-turn--tool-output block root)))
+    (concat
+     (and command
+          (propertize (concat "    $ " (alcove-turn--relativize command root) "\n")
+                      'face 'alcove-code 'wrap-prefix "      "))
+     (and output (alcove-turn-fold output "    " 'alcove-output)))))
 
 (defun alcove-turn--plan-string (block)
   "Return the plan BLOCK as a checklist."
@@ -457,6 +574,15 @@ Each option is a line of its own; RET on it, or a click, chooses it."
                               'mouse-face 'highlight
                               'help-echo "Click or press RET to choose this"))
                 (plist-get request :options) ""))))
+
+(defun alcove-turn--decision-string (block root)
+  "Return the answered request BLOCK, for the full history."
+  (concat "  " (propertize (alcove-turn-glyph 'request) 'face 'alcove-summary) " "
+          (propertize (concat (alcove-turn-request-title (alcove-turn-block-request block) root)
+                              " " (alcove-turn-glyph 'arrow) " "
+                              (or (alcove-turn-block-answer block) "no answer"))
+                      'face 'alcove-summary)
+          "\n"))
 
 ;;;; The finished turn
 

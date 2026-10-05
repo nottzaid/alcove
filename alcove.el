@@ -146,6 +146,10 @@ One of `starting', `loading', `reviving', `ready' or `failed'.")
 (defvar-local alcove--turn nil "The current or most recent turn.")
 (defvar-local alcove--queued nil "Prompt text waiting for the session to be ready.")
 (defvar-local alcove--history nil "Turns replayed while loading a session, newest first.")
+(defvar-local alcove--log nil "The session's finished turns, oldest first.")
+(defvar-local alcove--history-shown nil "Non-nil while the full history is shown.")
+(defvar-local alcove--history-end nil "Where the full history ends and the usual view begins.")
+(defvar-local alcove--compact-overlay nil "Hides the last exchange while the full history has it.")
 (defvar-local alcove--context nil "Regions to send with the next prompt.")
 (defvar-local alcove--prompt-start nil "Where the prompt being written begins.")
 (defvar-local alcove--live-start nil "Where the agent's reply begins during a turn.")
@@ -363,8 +367,8 @@ session couldn't be opened, it says why and how to retry."
      "\n" (alcove--prompt-bar)
      (alcove--key-hints
       (cond (failed `((,send . "retries") ("C-c ?" . "all keys")))
-            (answered '(("C-c C-n" . "new session") ("C-c C-a" . "agent")
-                        ("C-c C-m" . "model") ("C-c ?" . "all keys")))
+            (answered '(("C-c C-l" . "history") ("C-c C-n" . "new session")
+                        ("C-c C-a" . "agent") ("C-c ?" . "all keys")))
             (t '(("C-c C-a" . "agent") ("C-c C-m" . "model") ("C-c C-e" . "effort")
                  ("C-c ?" . "all keys"))))))))
 
@@ -691,8 +695,11 @@ On-off options are named only when they are on."
                " · "))
 
 (defun alcove--begin-turn (text)
-  "Clear the popup down to the prompt TEXT and open the agent's reply."
-  (let ((inhibit-read-only t))
+  "Clear the popup down to the prompt TEXT and open the agent's reply.
+The full history, if shown, stays above it."
+  (let ((inhibit-read-only t)
+        (history alcove--history-shown))
+    (when history (alcove--hide-full-history))
     (erase-buffer)
     (when (overlayp alcove--placeholder)
       (delete-overlay alcove--placeholder)
@@ -701,9 +708,10 @@ On-off options are named only when they are on."
     (insert (propertize text 'line-prefix (alcove--prompt-bar) 'wrap-prefix (alcove--prompt-bar))
             "\n\n" (alcove-turn-divider (alcove--label)))
     (setq alcove--live-start (point-marker)
-          alcove--turn (alcove-turn-create :prompt text)
+          alcove--turn (alcove-turn-create :prompt text :label (alcove--label))
           alcove--status-block nil
           buffer-read-only t)
+    (when history (alcove--show-full-history))
     (alcove--status (if (eq alcove--state 'ready)
                        (format "Waiting for %s" (alcove--agent-name alcove--agent))
                      (format "Starting %s" (alcove--agent-name alcove--agent))))
@@ -786,7 +794,8 @@ On-off options are named only when they are on."
   "Replace BLOCK's text with how it should look now."
   (let* ((blocks (alcove-turn-blocks alcove--turn))
          (previous (cadr (memq block (reverse blocks))))
-         (body (alcove-turn-block-string block t alcove--root (alcove--width)))
+         (body (alcove-turn-block-string block t alcove--root (alcove--width)
+                                        alcove--history-shown))
          (text (if (string-empty-p body) "" (concat (alcove-turn-separator previous block) body)))
          (next (alcove--next-marker block))
          (start (alcove-turn-block-marker block)))
@@ -798,13 +807,23 @@ On-off options are named only when they are on."
     (insert text)
     (when next (set-marker next (point)))))
 
-(defun alcove--erase (block)
-  "Remove BLOCK from the turn and the popup."
+(defun alcove--undraw (block)
+  "Remove BLOCK's text from the popup, keeping it in the turn."
   (when-let* ((start (alcove-turn-block-marker block)))
     (let ((inhibit-read-only t))
       (delete-region start (or (alcove--next-marker block) (point-max))))
-    (set-marker start nil))
-  (alcove-turn-remove alcove--turn block))
+    (set-marker start nil)
+    (setf (alcove-turn-block-marker block) nil)))
+
+(defun alcove--redraw-live ()
+  "Draw the running turn again, as the full history wants it or not."
+  (let ((windows (alcove--following-windows))
+        (inhibit-read-only t))
+    (alcove--clear-status)
+    (save-excursion
+      (dolist (block (alcove-turn-blocks alcove--turn))
+        (alcove--redraw block)))
+    (alcove--follow windows)))
 
 (defun alcove--finish-turn (stop-reason &optional problem)
   "End the turn and show its answer.
@@ -826,6 +845,10 @@ STOP-REASON is why the agent stopped; PROBLEM, if any, why it failed."
                          '(read-only t front-sticky (read-only) rear-nonsticky t))
     (setq buffer-read-only nil)
     (alcove--compose)
+    (setq alcove--log (append alcove--log (list turn)))
+    (when alcove--history-shown
+      (alcove--hide-full-history)
+      (alcove--show-full-history))
     (alcove--follow windows)
     (alcove-request-mode -1)
     (force-mode-line-update)
@@ -1010,12 +1033,17 @@ With Evil in insert state, switch to normal state, so moving works."
 
 (defun alcove--answer (block option)
   "Answer the request in BLOCK with OPTION, a plist from the agent.
-Nil cancels it."
+Nil cancels it.  The answer stays in the turn, for the full history."
   (funcall (plist-get (alcove-turn-block-request block) :reply)
            (list :outcome (if option
                               (list :outcome "selected" :optionId (plist-get option :optionId))
                             (list :outcome "cancelled"))))
-  (alcove--erase block)
+  (alcove--undraw block)
+  (setf (alcove-turn-block-kind block) 'decision
+        (alcove-turn-block-answer block) (if option (plist-get option :name) "cancelled"))
+  (when alcove--history-shown
+    (let ((inhibit-read-only t))
+      (save-excursion (alcove--redraw block))))
   (if (alcove-turn-requests alcove--turn)
       (alcove--point-to-request)
     (alcove-request-mode -1)
@@ -1023,6 +1051,14 @@ Nil cancels it."
     (dolist (window (get-buffer-window-list nil nil t))
       (set-window-point window (point-max))))
   (force-mode-line-update))
+
+(defun alcove-unfold (&optional event)
+  "Show the rest of the folded output at point, or clicked in EVENT."
+  (interactive (list last-nonmenu-event) alcove-mode)
+  (let ((pos (if (mouse-event-p event) (posn-point (event-start event)) (point))))
+    (unless (get-text-property pos 'alcove-fold)
+      (user-error "Nothing is folded here"))
+    (alcove-turn-unfold pos)))
 
 (defun alcove-answer-at-point (&optional event)
   "Answer the permission request with the option at point, or clicked in EVENT."
@@ -1106,30 +1142,45 @@ and the end of the turn says so."
 
 ;;;; Resuming
 
+(defconst alcove--interrupted-regexp "\\`\\[Request interrupted by user[^]]*\\]\\'"
+  "What Claude Code records as your words when you stopped a turn.")
+
+(defconst alcove--compacted-regexp
+  "\\`[ \t\n]*This session is being continued from a previous conversation"
+  "How Claude Code begins the summary it keeps when it compacts a session.")
+
 (defun alcove--remember-history (update)
   "Collect UPDATE, replayed while loading a session."
-  (let ((turn (car alcove--history)))
-    (if (equal (plist-get update :sessionUpdate) "user_message_chunk")
-        (let ((text (alcove-turn--chunk-text (plist-get update :content))))
-          (when (or (null turn) (alcove-turn-blocks turn))
-            (setq turn (alcove-turn-create :prompt "" :started nil))
-            (push turn alcove--history))
-          (when text
-            (setf (alcove-turn-prompt turn) (concat (alcove-turn-prompt turn) text))))
+  (let ((turn (car alcove--history))
+        (text (and (equal (plist-get update :sessionUpdate) "user_message_chunk")
+                   (alcove-turn--chunk-text (plist-get update :content)))))
+    (cond
+     ((not (equal (plist-get update :sessionUpdate) "user_message_chunk"))
       (unless turn
         (setq turn (alcove-turn-create :prompt "" :started nil))
         (push turn alcove--history))
-      (alcove-turn-update turn update))))
+      (alcove-turn-update turn update))
+     ;; Not something you wrote: the turn before it was stopped.
+     ((and turn text (string-match-p alcove--interrupted-regexp (string-trim text)))
+      (setf (alcove-turn-stop-reason turn) "cancelled"))
+     (t
+      (when (or (null turn) (alcove-turn-blocks turn))
+        (setq turn (alcove-turn-create :prompt "" :started nil))
+        (push turn alcove--history))
+      (when text
+        (setf (alcove-turn-prompt turn) (concat (alcove-turn-prompt turn) text)))))))
 
 (defun alcove--show-history ()
-  "Show the last answered turn of the loaded session."
+  "Show the last answered turn of the loaded session; keep all of them."
+  (dolist (turn alcove--history)
+    (setf (alcove-turn-finished turn) t)
+    (unless (alcove-turn-stop-reason turn)
+      (setf (alcove-turn-stop-reason turn) "end_turn")))
   (let ((turn (cl-find-if (lambda (turn) (not (string-empty-p (alcove-turn-answer turn))))
                           alcove--history))
         (inhibit-read-only t))
     (erase-buffer)
     (when turn
-      (setf (alcove-turn-finished turn) t
-            (alcove-turn-stop-reason turn) "end_turn")
       (insert (propertize (string-trim (alcove-turn-prompt turn))
                           'line-prefix (alcove--prompt-bar) 'wrap-prefix (alcove--prompt-bar))
               "\n\n" (alcove-turn-divider (alcove--label)))
@@ -1137,6 +1188,7 @@ and the end of the turn says so."
       (add-text-properties (point-min) (point-max)
                            '(read-only t front-sticky (read-only) rear-nonsticky t)))
     (setq alcove--turn turn
+          alcove--log (reverse alcove--history)
           alcove--history nil)
     (alcove--compose)))
 
@@ -1159,6 +1211,110 @@ and the end of the turn says so."
          (alcove--show-history)
          (force-mode-line-update)))
      (lambda (err) (alcove--failed buffer (alcove-acp-error-text err))))))
+
+;;;; The full history
+
+;; The popup shows the last exchange.  C-c C-l shows every turn of the
+;; session above it, in full: whole thoughts, the commands tools ran
+;; and what they printed, your answers to permission requests.  alcove
+;; keeps all it sees, because it is all there is: when an agent
+;; compacts a session, replaying it gives back only the summary, and
+;; some agents replay neither thoughts nor output.
+
+(defun alcove--full-turn (turn root width name)
+  "Return TURN in full, with paths under ROOT shortened.
+WIDTH is the popup's; NAME, the agent's, for turns that don't say."
+  (with-temp-buffer
+    (let ((prompt (string-trim (alcove-turn-prompt turn)))
+          (previous nil))
+      (if (string-match-p alcove--compacted-regexp prompt)
+          (insert (propertize (format "%s Earlier turns were compacted; %s kept only this summary\n"
+                                      (alcove-turn-glyph 'more) name)
+                              'face 'alcove-summary)
+                  (alcove-turn-fold (split-string prompt "\n") "  " 'alcove-output)
+                  "\n")
+        (insert (propertize prompt 'line-prefix (alcove--prompt-bar) 'wrap-prefix (alcove--prompt-bar))
+                "\n\n"))
+      (when (or (alcove-turn-blocks turn) (not (string-match-p alcove--compacted-regexp prompt)))
+        (insert (alcove-turn-divider (or (alcove-turn-label turn) name))))
+      (dolist (block (alcove-turn-blocks turn))
+        (let ((body (alcove-turn-block-string block nil root width t)))
+          (unless (string-empty-p body)
+            (let ((start (point)))
+              (insert (alcove-turn-separator previous block) body)
+              (when (eq (alcove-turn-block-kind block) 'message)
+                (alcove-turn-fontify-markdown start (point))))
+            (setq previous block))))
+      (when-let* ((problem (alcove-turn-error turn)))
+        (insert "\n" (propertize (concat (alcove-turn-glyph 'failed) " " problem)
+                                 'face 'alcove-failed 'wrap-prefix "  ")
+                "\n"))
+      (when-let* ((summary (alcove-turn-summary turn root)))
+        (insert "\n" summary "\n"))
+      (insert "\n")
+      (buffer-string))))
+
+(defun alcove--show-full-history ()
+  "Show every finished turn in full above the usual view."
+  (let* ((inhibit-read-only t)
+         (root alcove--root)
+         (width (alcove--width))
+         (name (alcove--agent-name alcove--agent))
+         (text (mapconcat (lambda (turn) (alcove--full-turn turn root width name))
+                          alcove--log "")))
+    (add-text-properties 0 (length text)
+                         '(read-only t front-sticky (read-only) rear-nonsticky t) text)
+    (save-excursion
+      (goto-char (point-min))
+      ;; Before markers, so the usual view, prompt and all, moves down.
+      (insert-before-markers text)
+      (setq alcove--history-end (point-marker)))
+    ;; The last exchange is in the history already, in full.
+    (unless (alcove-turn-running-p alcove--turn)
+      (setq alcove--compact-overlay (make-overlay alcove--history-end alcove--prompt-start))
+      (overlay-put alcove--compact-overlay 'invisible t))
+    (setq alcove--history-shown t)
+    (when (alcove-turn-running-p alcove--turn)
+      (alcove--redraw-live))))
+
+(defun alcove--hide-full-history ()
+  "Go back to the usual view."
+  (let ((inhibit-read-only t))
+    (when (markerp alcove--history-end)
+      (delete-region (point-min) alcove--history-end)
+      (set-marker alcove--history-end nil))
+    (when (overlayp alcove--compact-overlay)
+      (delete-overlay alcove--compact-overlay))
+    (setq alcove--history-end nil
+          alcove--compact-overlay nil
+          alcove--history-shown nil)
+    (when (alcove-turn-running-p alcove--turn)
+      (alcove--redraw-live))))
+
+(defun alcove--show-end (window)
+  "Scroll WINDOW to the end of the popup, filling it from the top if all fits."
+  (with-selected-window window
+    (goto-char (point-max))
+    (set-window-start window (point-min) t)
+    (unless (pos-visible-in-window-p (point-max) window)
+      (recenter (if (overlayp alcove--placeholder) -2 -1)))))
+
+(defun alcove-toggle-history ()
+  "Show the whole session in full above the last exchange, or hide it.
+The full history has each turn's thoughts, the commands tools ran and
+what they printed, and your answers to permission requests.  Your
+prompt stays below it, as you left it."
+  (interactive nil alcove-mode)
+  (if alcove--history-shown
+      (alcove--hide-full-history)
+    (unless (or alcove--log (alcove-turn-running-p alcove--turn))
+      (user-error "Nothing has happened in this session yet"))
+    (alcove--show-full-history))
+  (dolist (window (get-buffer-window-list nil nil t))
+    (alcove--show-end window))
+  (force-mode-line-update)
+  (when alcove--history-shown
+    (message "Full history; %s hides it" (alcove--key-text 'alcove-toggle-history))))
 
 (defun alcove--connect-now (agent)
   "Return a ready connection to AGENT, waiting for it to start."
@@ -1229,7 +1385,11 @@ called if you choose none."
               (propertize "loading" 'face 'alcove-summary)))
      ((eq alcove--state 'failed)
       (propertize (concat (alcove-turn-glyph 'failed) " couldn't start") 'face 'alcove-failed))
-     (t (alcove--usage-text)))))
+     (t (concat (and alcove--history-shown
+                     (propertize (format "full history %s %s hides  " (alcove-turn-glyph 'dot)
+                                         (alcove--key-text 'alcove-toggle-history))
+                                 'face 'alcove-summary))
+                (alcove--usage-text))))))
 
 (defun alcove--context-share ()
   "Return the percentage of the context window the session uses, or nil."
@@ -1340,12 +1500,15 @@ Each run of text keeps its properties."
   "C-c C-a" #'alcove-switch-agent
   "C-c C-r" #'alcove-resume
   "C-c C-x" #'alcove-clear-context
+  "C-c C-l" #'alcove-toggle-history
   "C-c ?" #'alcove-keys)
 
 (keymap-set alcove-turn-file-map "<mouse-1>" #'alcove-visit-file)
 (keymap-set alcove-turn-file-map "RET" #'alcove-visit-file)
 (keymap-set alcove-turn-option-map "<mouse-1>" #'alcove-answer-at-point)
 (keymap-set alcove-turn-option-map "RET" #'alcove-answer-at-point)
+(keymap-set alcove-turn-fold-map "<mouse-1>" #'alcove-unfold)
+(keymap-set alcove-turn-fold-map "RET" #'alcove-unfold)
 
 (defvar evil-ex-commands)
 (declare-function evil-ex-define-cmd "evil-ex")
@@ -1361,7 +1524,8 @@ Send with \\[alcove-send] (or :w with Evil).  While the agent works,
 \\[alcove-cancel] stops it; otherwise it puts the popup away, as does
 :q.  :wq sends and puts the popup away; you get a notification when
 the agent is done.  When the agent asks permission, the cursor goes to
-its options: move to one and press RET, or click it.
+its options: move to one and press RET, or click it.  \\[alcove-toggle-history]
+shows the whole session in full, and hides it again.
 
 \\{alcove-mode-map}"
   ;; The fringe holds only the prompt bar: no wrap arrows, and the
@@ -1574,8 +1738,12 @@ With SESSION-ID, load that session through CONN instead."
       (rename-buffer (generate-new-buffer-name
                       (format "*alcove: %s (%s)*" (file-name-nondirectory alcove--root)
                               (alcove--agent-name agent)))))
+    (when (overlayp alcove--compact-overlay)
+      (delete-overlay alcove--compact-overlay))
     (setq alcove--session nil alcove--turn nil alcove--options nil alcove--usage nil
-          alcove--context-warned nil alcove--state nil alcove--problem nil)
+          alcove--context-warned nil alcove--state nil alcove--problem nil
+          alcove--log nil alcove--history-shown nil alcove--history-end nil
+          alcove--compact-overlay nil)
     (erase-buffer)
     (alcove--compose)
     (if session-id
@@ -1680,6 +1848,8 @@ do; choose one with C-c C-m"
                      '("Model" alcove-select-model)
                      '("Effort" alcove-select-effort)
                      '("Options" alcove-set-option)
+                     (list (if alcove--history-shown "Hide the full history" "Full history")
+                           'alcove-toggle-history)
                      '("New session" alcove-new-session)
                      '("Resume a session" alcove-resume)
                      (and alcove--context '("Drop the attached regions" alcove-clear-context))

@@ -556,10 +556,12 @@ puts the popup back as it was whether you choose or cancel."
       (delete-directory one t)
       (delete-directory two t))))
 
-;;;; Resuming
+;;;; Resuming and the full history
 
 (ert-deftest alcove-resume-loads-into-the-popup-in-use ()
-  "Resuming from a popup loads the session there; no second popup opens."
+  "Resuming from a popup loads the session there; no second popup opens.
+The full history then has every replayed turn, and a turn Claude Code
+says you interrupted shows as stopped, not as something you wrote."
   (let* ((dir (alcove-test--project))
          (alcove-agents (list (alcove-test--fake 'claude "claude-load" dir)))
          (alcove-default-agent 'claude)
@@ -580,7 +582,12 @@ puts the popup back as it was whether you choose or cancel."
                             "the session to load")
           (should (equal (alcove--popups) (list popup)))
           (with-current-buffer popup
-            (alcove-test--should-show (nth 3 alcove-test--prompts))
+            (should-not (string-search (nth 0 alcove-test--prompts) (alcove-test--text)))
+            (alcove-toggle-history)
+            (dolist (prompt alcove-test--prompts)
+              (should (string-search prompt (alcove-test--text))))
+            (alcove-test--should-show "$ echo alcove-$((40+2))" "alcove-42" "cancelled")
+            (should-not (string-search "Request interrupted" (alcove-test--text)))
             (should (equal (alcove--prompt-text) ""))))
       (dolist (buffer (alcove--popups)) (kill-buffer buffer))
       (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
@@ -607,6 +614,84 @@ list: the agent can't list them, or none were made in this project."
       (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
       (delete-directory dir t)
       (delete-directory elsewhere t))))
+
+(ert-deftest alcove-history-shows-every-turn-in-full ()
+  "C-c C-l shows all turns in full above your prompt, which is left as it
+was; C-c C-l again brings back the usual view."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (should-error (alcove-toggle-history) :type 'user-error)
+      (alcove-test--send (nth 0 alcove-test--prompts))
+      (alcove-test--finish)
+      (alcove-test--send (nth 1 alcove-test--prompts))
+      (alcove-test--request)
+      (alcove-test--answer "Allow once")
+      (alcove-test--finish)
+      (alcove-test--send (nth 2 alcove-test--prompts))
+      (alcove-test--request)
+      (alcove-test--answer "Allow once")
+      (alcove-test--finish)
+      (goto-char (point-max))
+      (insert "a draft")
+      (let ((usual (alcove-test--text))
+            (thought (cl-loop for turn in alcove--log
+                              thereis (cl-loop for block in (alcove-turn-blocks turn)
+                                               when (eq (alcove-turn-block-kind block) 'thought)
+                                               return (string-trim (alcove-turn--text block))))))
+        (should-not (string-search (nth 0 alcove-test--prompts) usual))
+        (alcove-toggle-history)
+        (should (string-search "full history" (alcove--mode-line)))
+        ;; Every prompt, whole thoughts, commands and what they printed,
+        ;; and your answers.
+        (dolist (prompt (seq-take alcove-test--prompts 3))
+          (should (string-search prompt (alcove-test--text))))
+        (should (string-search thought (alcove-test--text)))
+        (alcove-test--should-show "$ echo alcove-$((40+2))\n    alcove-42"
+                                 "? notes.txt → Allow once" "Wrote file successfully.")
+        ;; The last exchange is there in full, so its short form is hidden.
+        (should (overlay-get alcove--compact-overlay 'invisible))
+        (should (equal (alcove--prompt-text) "a draft"))
+        (alcove-toggle-history)
+        (should (equal (alcove-test--text) usual))
+        (should (equal (alcove--prompt-text) "a draft"))
+        (should-not (string-search "full history" (alcove--mode-line)))))))
+
+(ert-deftest alcove-history-stays-through-the-next-turn ()
+  "With the full history shown, the next turn runs below it, and joins it."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (alcove-test--send (nth 0 alcove-test--prompts))
+      (alcove-test--finish)
+      (alcove-toggle-history)
+      (alcove-test--send (nth 1 alcove-test--prompts))
+      (alcove-test--request)
+      (should (string-search (nth 0 alcove-test--prompts) (alcove-test--text)))
+      (alcove-test--answer "Allow once")
+      (alcove-test--finish)
+      (should alcove--history-shown)
+      (should (= (length alcove--log) 2))
+      (alcove-test--should-show (nth 0 alcove-test--prompts) "? notes.txt → Allow once"))))
+
+(ert-deftest alcove-history-says-when-turns-were-compacted ()
+  "A session Claude Code compacted replays only its summary, and says so;
+long text folds, and RET on the fold shows the rest."
+  (let* ((summary (concat "This session is being continued from a previous conversation "
+                          "that ran out of context.\nSummary:\n"
+                          (mapconcat #'number-to-string (number-sequence 1 30) "\n")))
+         (turn (alcove-turn-create :prompt summary :started nil :finished t
+                                  :stop-reason "end_turn")))
+    (alcove-turn-update turn '(:sessionUpdate "agent_message_chunk" :messageId "m"
+                              :content (:type "text" :text "Carrying on.")))
+    (with-temp-buffer
+      (insert (alcove--full-turn turn "/p" 70 "Claude Code"))
+      (should (string-search "Earlier turns were compacted; Claude Code kept only this summary"
+                             (buffer-string)))
+      (should (string-search "Carrying on." (buffer-string)))
+      (should-not (string-search "\n  30\n" (buffer-string)))
+      (goto-char (point-min))
+      (search-forward "more lines")
+      (alcove-turn-unfold (point))
+      (should (string-search "\n  30\n" (buffer-string))))))
 
 ;;;; Hints
 
@@ -659,9 +744,9 @@ list: the agent can't list them, or none were made in this project."
         (cl-letf (((symbol-function 'alcove-cancel) (lambda () (interactive) (setq ran t))))
           (alcove-keys)
           (setq shown (alcove-test--choose "Hide the popup")))
-        (dolist (text '("Model" "C-c C-m" "Effort" "C-c C-e" "New session" "C-c C-n"
-                        "Resume a session" "Hide the popup" "C-c C-k"
-                        "Select a region before"))
+        (dolist (text '("Model" "C-c C-m" "Effort" "C-c C-e" "Full history" "C-c C-l"
+                        "New session" "C-c C-n" "Resume a session" "Hide the popup"
+                        "C-c C-k" "Select a region before"))
           (should (string-search text shown)))
         (should ran)))))
 
