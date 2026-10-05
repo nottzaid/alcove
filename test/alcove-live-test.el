@@ -45,11 +45,10 @@
       (when (> (float-time) deadline)
         (ert-fail "The agent took more than five minutes"))
       (when-let* ((request (car (alcove-turn-requests alcove--turn))))
-        (alcove-answer (car (rassoc (cl-find "allow_once"
-                                            (plist-get (alcove-turn-block-request request) :options)
-                                            :key (lambda (o) (plist-get o :kind))
-                                            :test #'equal)
-                                   (alcove-turn-request-keys (alcove-turn-block-request request))))))
+        (alcove--answer request (cl-find "allow_once"
+                                        (plist-get (alcove-turn-block-request request) :options)
+                                        :key (lambda (o) (plist-get o :kind))
+                                        :test #'equal)))
       (accept-process-output nil 0.05))))
 
 (defun alcove-live--run (agent)

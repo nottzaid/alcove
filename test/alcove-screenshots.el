@@ -72,8 +72,10 @@
                        (:optionId "always" :kind "allow_always" :name "Yes, and don't ask again")
                        (:optionId "reject" :kind "reject_once" :name "No")))))
     (alcove-request-mode 1)
+    (alcove--point-to-request)
     (alcove-shots--save "working")
-    (alcove--answer (car (alcove-turn-requests alcove--turn)) "allow")
+    (let ((request (car (alcove-turn-requests alcove--turn))))
+      (alcove--answer request (car (plist-get (alcove-turn-block-request request) :options))))
     (alcove--update '(:sessionUpdate "tool_call" :toolCallId "3" :title "Edit report.py" :kind "edit" :status "completed"
                      :locations ((:path "/home/you/src/tally/report.py"))))
     (alcove--update '(:sessionUpdate "tool_call" :toolCallId "4" :title "pytest" :kind "execute" :status "completed"))

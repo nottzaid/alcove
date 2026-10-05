@@ -69,8 +69,9 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
             (alcove--sessions (make-hash-table :test #'equal)))
        (unwind-protect
            (progn ,@body)
-         (dolist (buffer (alcove--popups))
-           (kill-buffer buffer))
+         (dolist (buffer (buffer-list))
+           (when (memq (buffer-local-value 'major-mode buffer) '(alcove-mode alcove-list-mode))
+             (kill-buffer buffer)))
          (pcase-dolist (`(,_ . ,conn) alcove--connections)
            (alcove-acp-stop conn))
          (delete-directory dir t)))))
@@ -106,6 +107,52 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
   (dolist (string strings)
     (should (string-search string (alcove-test--text)))))
 
+(defun alcove-test--answer (name)
+  "Answer the oldest permission request with its option called NAME.
+The cursor goes to the option's line and RET is pressed there."
+  (let* ((block (car (alcove-turn-requests alcove--turn)))
+         (option (cl-find name (plist-get (alcove-turn-block-request block) :options)
+                          :key (lambda (o) (plist-get o :name)) :test #'equal))
+         (pos (and option (text-property-any (point-min) (point-max) 'alcove-option option))))
+    (unless pos
+      (ert-fail (format "No option called %s" name)))
+    (goto-char pos)
+    (should (eq (lookup-key (get-text-property (point) 'keymap) (kbd "RET"))
+                #'alcove-answer-at-point))
+    (alcove-answer-at-point)))
+
+(defun alcove-test--list ()
+  "Return the list of choices on screen; fail if there is none."
+  (or (cl-find-if (lambda (buffer)
+                    (and (eq (buffer-local-value 'major-mode buffer) 'alcove-list-mode)
+                         (get-buffer-window buffer t)))
+                  (buffer-list))
+      (ert-fail "No list of choices is shown")))
+
+(defun alcove-test--list-text ()
+  "Return the heading and the lines of the list on screen."
+  (with-current-buffer (alcove-test--list)
+    (concat (substring-no-properties header-line-format) "\n"
+            (buffer-substring-no-properties (point-min) (point-max))
+            (mapconcat (lambda (overlay)
+                         (substring-no-properties (or (overlay-get overlay 'after-string) "")))
+                       (overlays-in (point-min) (point-max)) ""))))
+
+(defun alcove-test--choose (&optional label)
+  "Choose LABEL, or else the choice under the cursor, in the list on screen.
+Return what the list showed."
+  (let ((text (alcove-test--list-text)))
+    (with-current-buffer (alcove-test--list)
+      (when label
+        (goto-char (point-min))
+        (unless (re-search-forward (format "^ *\\(?:[●○*-] \\)?\\(?:[^\n/]*/\\)?%s\\(?: \\|$\\)"
+                                           (regexp-quote label))
+                                   nil t)
+          (ert-fail (format "No choice called %s in:\n%s" label text)))
+        (beginning-of-line))
+      (alcove-list-choose-at-point))
+    text))
+
 (defun alcove-test--cancel-after-first-words ()
   "Stop the turn once the agent has started answering."
   (alcove-test--wait (lambda () (alcove-turn-blocks alcove--turn)) "the agent to start")
@@ -133,13 +180,11 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
 
       (alcove-test--send (nth 1 alcove-test--prompts))
       (alcove-test--request)
-      (alcove-test--should-show "? notes.txt" "+hello from alcove" "o Allow once" "r Reject")
-      ;; Options can be chosen at point too, as a click or RET would.
-      (goto-char (point-min))
-      (search-forward "Allow once")
-      (goto-char (match-beginning 0))
-      (should (eq (lookup-key (get-text-property (point) 'keymap) (kbd "RET"))
-                  #'alcove-answer-at-point))
+      (alcove-test--should-show "? notes.txt" "+hello from alcove"
+                               "○ Allow once\n    ○ Always allow\n    ○ Reject")
+      ;; The cursor waits on the first option, highlighted.
+      (should (equal (plist-get (get-text-property (point) 'alcove-option) :name) "Allow once"))
+      (should (overlay-buffer alcove--option-overlay))
       (alcove-answer-at-point)
       (alcove-test--finish)
       (should (equal (with-temp-buffer
@@ -152,7 +197,7 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
       (alcove-test--send (nth 2 alcove-test--prompts))
       (alcove-test--request)
       (alcove-test--should-show "$ echo alcove-$((40+2))")
-      (alcove-answer "o")
+      (alcove-test--answer "Allow once")
       (alcove-test--finish)
       (alcove-test--should-show "alcove-42" "ran 1 command")
 
@@ -169,13 +214,10 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
       (alcove-test--should-show "── Claude Code" "pong")
 
       (alcove-test--send (nth 1 alcove-test--prompts))
-      (let ((request (alcove-test--request)))
-        (should (equal (mapcar #'car (alcove-turn-request-keys
-                                      (alcove-turn-block-request request)))
-                       '("o" "a" "r"))))
+      (alcove-test--request)
       (alcove-test--should-show "? Write notes.txt" "+hello from alcove"
-                               "Yes, allow all edits during this session")
-      (alcove-answer "o")
+                               "○ Yes\n    ○ Yes, allow all edits during this session\n    ○ No")
+      (alcove-test--answer "Yes")
       (alcove-test--finish)
       (alcove-test--should-show "done" "edited notes.txt")
 
@@ -236,11 +278,12 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
            (alcove--connections nil)
            (alcove--sessions (make-hash-table :test #'equal)))
       (unwind-protect
-          (cl-letf (((symbol-function 'read-char-choice)
-                     (lambda (_prompt keys &rest _) (car keys))))
+          (progn
             (let ((default-directory (file-name-as-directory dir))
                   (alcove-default-agent agent))
               (alcove-resume))
+            ;; The newest session is under the cursor.
+            (should (string-search "Resume · 1 session" (alcove-test--choose)))
             (alcove-test--wait (lambda () (eq alcove--state 'ready)) "the session to load")
             (alcove-test--should-show prompt answer)
             (should (equal (alcove--prompt-text) "")))
@@ -327,65 +370,87 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
 
 ;;;; Choosing
 
-(ert-deftest alcove-choice-keys-come-from-the-names ()
-  "Menu keys are letters from each name, distinct, or digits when numbered."
-  (should (equal (alcove--choice-keys '("OpenCode" "Claude Code" "Codex" "Cline"))
-                 '(?o ?c ?d ?l)))
-  (should (equal (alcove--choice-keys '("Manual" "Accept edits" "Plan" "Auto" "Bypass permissions"))
-                 '(?m ?a ?p ?u ?b)))
-  (should (equal (alcove--choice-keys '("x" "y" "z") t) '(?1 ?2 ?3))))
+(ert-deftest alcove-list-takes-the-window-and-gives-it-back ()
+  "A list shows in the popup's window, starts on the current choice, and
+puts the popup back as it was whether you choose or cancel."
+  (alcove-test--with-agent (opencode "opencode-session")
+    (with-current-buffer (alcove-test--open dir)
+      (insert "half a prompt")
+      (let ((popup (current-buffer))
+            (window (get-buffer-window (current-buffer)))
+            chosen)
+        (alcove--choose "Mode" '(("Build" build) ("Plan" plan "Read only"))
+                       :current 'build :then (lambda (value) (setq chosen value)))
+        (let ((list (alcove-test--list)))
+          (should (eq (window-buffer window) list))
+          (with-current-buffer list
+            (should (looking-at-p "Build"))
+            (should (string-search "● Build" (buffer-string)))
+            (should (string-search "○ Plan" (buffer-string)))
+            (forward-line 1)
+            (alcove-list-choose-at-point))
+          (should-not (buffer-live-p list)))
+        (should (eq chosen 'plan))
+        (should (eq (window-buffer window) popup))
+        (should (equal (alcove--prompt-text) "half a prompt"))
+        (setq chosen nil)
+        (alcove--choose "Mode" '(("Build" build) ("Plan" plan))
+                       :then (lambda (value) (setq chosen value))
+                       :cancel (lambda () (setq chosen 'cancelled)))
+        (with-current-buffer (alcove-test--list) (alcove-list-cancel))
+        (should (eq chosen 'cancelled))
+        (should (eq (window-buffer window) popup))))))
 
 (ert-deftest alcove-offers-only-installed-agents ()
-  "The agent menu lists agents that can run; one is used without asking."
+  "The agent list offers agents that can run; one is used without asking."
   (let ((alcove-agents '((here :name "Here" :command ("sh"))
                         (there :name "There" :command ("true"))
                         (gone :name "Gone" :command ("alcove-no-such-program")
                               :install "npm install -g gone")))
         (alcove--last-agent nil)
-        offered note)
-    (cl-letf (((symbol-function 'alcove--menu)
-               (lambda (_title choices &optional _current menu-note &rest _)
-                 (setq offered (mapcar #'car choices) note menu-note)
-                 (cadr (car choices)))))
-      (should (eq (alcove--read-agent) 'here))
+        offered note chosen)
+    (cl-letf (((symbol-function 'alcove--choose)
+               (lambda (_title choices &rest args)
+                 (setq offered (mapcar #'car choices) note (plist-get args :note))
+                 (funcall (plist-get args :then) (cadr (car choices))))))
+      (alcove--read-agent "Agent" nil (lambda (agent) (setq chosen agent)))
+      (should (eq chosen 'here))
       (should (equal offered '("Here" "There")))
       (should (equal note "Not installed: Gone")))
     (setq alcove-agents '((here :name "Here" :command ("sh"))
-                         (gone :name "Gone" :command ("alcove-no-such-program"))))
-    (should (eq (alcove--read-agent) 'here))
+                         (gone :name "Gone" :command ("alcove-no-such-program")))
+          chosen nil)
+    (alcove--read-agent "Agent" nil (lambda (agent) (setq chosen agent)))
+    (should (eq chosen 'here))
     (setq alcove-agents '((gone :name "Gone" :command ("alcove-no-such-program")
                                :install "npm install -g gone")))
-    (should-error (alcove--read-agent) :type 'user-error)))
+    (should-error (alcove--read-agent "Agent" nil #'ignore) :type 'user-error)))
 
-(ert-deftest alcove-option-menu-sets-the-chosen-value ()
-  "C-c C-o lists the session's options; choosing Mode then Plan sets it."
+(defun alcove-test--watch-options ()
+  "Return a function that returns the option changes sent so far, newest first."
+  (let ((sent nil))
+    (add-hook 'alcove-acp-trace-functions
+              (lambda (_ direction line)
+                (when (and (eq direction 'out) (string-search "set_config_option" line))
+                  (push line sent))))
+    (lambda () sent)))
+
+(ert-deftest alcove-option-list-sets-the-chosen-value ()
+  "C-c C-o lists the session's options; choosing Session Mode then Plan sets it."
   (alcove-test--with-agent (opencode "opencode-session")
     (with-current-buffer (alcove-test--open dir)
-      ;; OpenCode offers Model and Session Mode, whose values it names
-      ;; in lower case; the menus capitalize them.
-      (let ((keys (list ?s ?p)) sent prompts)
-        (add-hook 'alcove-acp-trace-functions
-                  (lambda (_ direction line)
-                    (when (and (eq direction 'out) (string-search "set_config_option" line))
-                      (push line sent))))
+      (let ((sent (alcove-test--watch-options)))
         (unwind-protect
-            (cl-letf (((symbol-function 'read-char-choice)
-                       (lambda (prompt _keys &rest _)
-                         (push (substring-no-properties prompt) prompts)
-                         (pop keys))))
-              (alcove-set-option))
+            (progn
+              (alcove-set-option)
+              ;; OpenCode names its values in lower case; lists capitalize them.
+              (should (string-search "Session Mode" (alcove-test--choose "Session Mode")))
+              (let ((shown (alcove-test--choose "Plan")))
+                (should (string-search "● Build" shown))
+                (should (string-search "○ Plan" shown))))
           (setq alcove-acp-trace-functions nil))
-        (should (string-search "s  Session Mode" (cadr prompts)))
-        (should (string-search "Build" (car prompts)))
-        (should (string-search "Plan" (car prompts)))
-        (should (string-search "\"configId\":\"mode\"" (car sent)))
-        (should (string-search "\"value\":\"plan\"" (car sent)))))))
-
-(defun alcove-test--key-for (label prompt)
-  "Return the key PROMPT's menu shows beside LABEL."
-  (and (string-match (format "\\([[:alnum:]]\\)  \\(?:[^ ] \\)?%s\\>" (regexp-quote label))
-                     prompt)
-       (string-to-char (match-string 1 prompt))))
+        (should (string-search "\"configId\":\"mode\"" (car (funcall sent))))
+        (should (string-search "\"value\":\"plan\"" (car (funcall sent))))))))
 
 (ert-deftest alcove-effort-is-a-key-away ()
   "C-c C-e chooses the reasoning effort, or says why there is none."
@@ -398,32 +463,33 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
   (alcove-test--with-agent (claude "claude-session")
     (with-current-buffer (alcove-test--open dir)
       (should (string-search "Xhigh effort" (alcove--mode-line)))
-      (let (sent shown)
-        (add-hook 'alcove-acp-trace-functions
-                  (lambda (_ direction line)
-                    (when (and (eq direction 'out) (string-search "set_config_option" line))
-                      (push line sent))))
+      (let ((sent (alcove-test--watch-options)))
         (unwind-protect
-            (cl-letf (((symbol-function 'read-char-choice)
-                       (lambda (prompt _keys &rest _)
-                         (setq shown (substring-no-properties prompt))
-                         (alcove-test--key-for "Low" shown))))
-              (alcove-select-effort))
+            (progn
+              (alcove-select-effort)
+              (should (string-search "Effort" (alcove-test--choose "Low"))))
           (setq alcove-acp-trace-functions nil))
-        (should (string-search "Effort" shown))
-        (should (string-search "\"configId\":\"effort\"" (car sent)))
-        (should (string-search "\"value\":\"low\"" (car sent)))))))
+        (should (string-search "\"configId\":\"effort\"" (car (funcall sent))))
+        (should (string-search "\"value\":\"low\"" (car (funcall sent))))))))
 
 (ert-deftest alcove-mode-line-parts-can-be-clicked ()
   "The model, effort and mode in the mode line open their choices."
   (alcove-test--with-agent (claude "claude-session")
     (with-current-buffer (alcove-test--open dir)
-      (let ((line (alcove--mode-line)))
-        (dolist (pair '(("Opus 5.5" . alcove-select-model)
+      (let ((line (alcove--mode-line))
+            (event (list 'mouse-1 (posn-at-point (point-min) (get-buffer-window)))))
+        (dolist (pair '(("Claude Code" . alcove-switch-agent)
+                        ("Opus 5.5" . alcove-select-model)
                         ("Xhigh effort" . alcove-select-effort)
                         ("Manual" . alcove-set-option)))
-          (let ((map (get-text-property (string-search (car pair) line) 'local-map line)))
-            (should (eq (lookup-key map [mode-line mouse-1]) (cdr pair)))))))))
+          (let ((map (get-text-property (string-search (car pair) line) 'local-map line))
+                ran)
+            (cl-letf (((symbol-function (cdr pair))
+                       (lambda () (interactive) (setq ran (current-buffer)))))
+              ;; Clicked from another window, it still acts on the popup.
+              (with-temp-buffer
+                (funcall (lookup-key map [mode-line mouse-1]) event)))
+            (should (eq ran (current-buffer)))))))))
 
 (ert-deftest alcove-empty-prompt-shows-the-keys ()
   "The hint in an empty prompt names the keys that change the session."
@@ -452,16 +518,11 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
          (alcove-default-agent 'opencode)
          (alcove--connections nil)
          (alcove--last-agent nil)
-         (alcove--sessions (make-hash-table :test #'equal))
-         shown)
+         (alcove--sessions (make-hash-table :test #'equal)))
     (unwind-protect
         (with-current-buffer (alcove-test--open dir)
-          (cl-letf (((symbol-function 'read-char-choice)
-                     (lambda (prompt _keys &rest _)
-                       (setq shown (substring-no-properties prompt))
-                       (alcove-test--key-for "Claude Code" shown))))
-            (alcove-switch-agent))
-          (should (string-search "● OpenCode" shown))
+          (alcove-switch-agent)
+          (should (string-search "● OpenCode" (alcove-test--choose "Claude Code")))
           (alcove-test--wait (lambda () (eq alcove--state 'ready)) "Claude's session")
           (should (eq alcove--agent 'claude))
           (should (string-search "Claude Code" (buffer-name)))
@@ -483,10 +544,9 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
          (alcove--sessions (make-hash-table :test #'equal)))
     (unwind-protect
         (progn
-          (cl-letf (((symbol-function 'read-char-choice)
-                     (lambda (prompt _keys &rest _)
-                       (alcove-test--key-for "OpenCode" (substring-no-properties prompt)))))
-            (let ((default-directory (file-name-as-directory one))) (alcove)))
+          (let ((default-directory (file-name-as-directory one))) (alcove))
+          ;; Nothing used before, so it asks, in the popup.
+          (alcove-test--choose "OpenCode")
           (should (eq alcove--last-agent 'opencode))
           (let ((default-directory (file-name-as-directory two))) (alcove))
           (should (string-search "OpenCode, as last time; C-c C-a switches agent"
@@ -495,6 +555,58 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
       (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
       (delete-directory one t)
       (delete-directory two t))))
+
+;;;; Resuming
+
+(ert-deftest alcove-resume-loads-into-the-popup-in-use ()
+  "Resuming from a popup loads the session there; no second popup opens."
+  (let* ((dir (alcove-test--project))
+         (alcove-agents (list (alcove-test--fake 'claude "claude-load" dir)))
+         (alcove-default-agent 'claude)
+         (alcove-notify nil)
+         (alcove--connections nil)
+         (alcove--last-agent nil)
+         (alcove--sessions (make-hash-table :test #'equal)))
+    (unwind-protect
+        (let ((popup (let ((default-directory (file-name-as-directory dir)))
+                       (alcove)
+                       (current-buffer))))
+          ;; The recording has no new session to open; this popup fails
+          ;; to start one, which is beside the point here.
+          (alcove-test--wait (lambda () (memq alcove--state '(failed ready))) "the popup")
+          (with-current-buffer popup (alcove-resume))
+          (alcove-test--choose)
+          (alcove-test--wait (lambda () (with-current-buffer popup (eq alcove--state 'ready)))
+                            "the session to load")
+          (should (equal (alcove--popups) (list popup)))
+          (with-current-buffer popup
+            (alcove-test--should-show (nth 3 alcove-test--prompts))
+            (should (equal (alcove--prompt-text) ""))))
+      (dolist (buffer (alcove--popups)) (kill-buffer buffer))
+      (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
+      (delete-directory dir t))))
+
+(ert-deftest alcove-resume-leaves-no-popup-when-it-cant ()
+  "A popup opened only to list sessions goes away when there are none to
+list: the agent can't list them, or none were made in this project."
+  (let* ((dir (alcove-test--project))
+         (elsewhere (alcove-test--project))
+         (alcove--connections nil)
+         (alcove--sessions (make-hash-table :test #'equal)))
+    (unwind-protect
+        (pcase-dolist (`(,agent ,transcript ,complaint)
+                       '((cline "cline-error" "list its sessions")
+                         (claude "claude-load" "No earlier Claude Code sessions")))
+          (let ((alcove-agents (list (alcove-test--fake agent transcript elsewhere)))
+                (alcove-default-agent agent))
+            (with-temp-buffer
+              (setq default-directory (file-name-as-directory dir))
+              (should (string-search complaint (cadr (should-error (alcove-resume))))))
+            (should-not (alcove--popups))))
+      (dolist (buffer (alcove--popups)) (kill-buffer buffer))
+      (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
+      (delete-directory dir t)
+      (delete-directory elsewhere t))))
 
 ;;;; Hints
 
@@ -544,12 +656,9 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
   (alcove-test--with-agent (opencode "opencode-session")
     (with-current-buffer (alcove-test--open dir)
       (let (shown ran)
-        (cl-letf (((symbol-function 'read-char-choice)
-                   (lambda (prompt _keys &rest _)
-                     (setq shown (substring-no-properties prompt))
-                     (alcove-test--key-for "Hide the popup" shown)))
-                  ((symbol-function 'alcove-cancel) (lambda () (interactive) (setq ran t))))
-          (alcove-keys))
+        (cl-letf (((symbol-function 'alcove-cancel) (lambda () (interactive) (setq ran t))))
+          (alcove-keys)
+          (setq shown (alcove-test--choose "Hide the popup")))
         (dolist (text '("Model" "C-c C-m" "Effort" "C-c C-e" "New session" "C-c C-n"
                         "Resume a session" "Hide the popup" "C-c C-k"
                         "Select a region before"))
@@ -564,7 +673,7 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
       (alcove-test--finish)
       (alcove-test--send (nth 1 alcove-test--prompts))
       (alcove-test--request)
-      (alcove-answer "o")
+      (alcove-test--answer "Allow once")
       (setq alcove--queued "next")
       (should (string-search "C-c C-k stops" (substring-no-properties (alcove--mode-line-status))))
       (alcove-dismiss)
@@ -580,7 +689,7 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
       (alcove-test--finish)
       (alcove-test--send (nth 1 alcove-test--prompts))
       (alcove-test--request)
-      (alcove-answer "o")
+      (alcove-test--answer "Allow once")
       (alcove-test--finish)
       (goto-char (point-min))
       (search-forward "edited notes.txt")
@@ -619,8 +728,8 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
                  "Plans only"))
   (alcove-test--with-agent (opencode "opencode-session")
     (with-current-buffer (alcove-test--open dir)
-      (cl-letf (((symbol-function 'alcove--pick) (lambda (&rest _) "opencode/big-pickle")))
-        (alcove-select-model))
+      (alcove-select-model)
+      (should (string-search "Model · 6 models" (alcove-test--choose "Big Pickle")))
       (alcove-test--wait (lambda () (string-prefix-p "Model:" (alcove-test--last-message)))
                         "the confirmation")
       (should (equal (alcove-test--last-message) "Model: Big Pickle · no effort setting")))))
@@ -829,7 +938,7 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
       (alcove-test--send (nth 1 alcove-test--prompts))
       (alcove-test--request)
       (should (string-search "needs your answer" (alcove--mode-line)))
-      (alcove-answer "o")
+      (alcove-test--answer "Allow once")
       (alcove-test--finish)
       (should-not (string-search "needs your answer" (alcove--mode-line)))
       ;; A % must reach the mode line escaped, in the same face as its number.
@@ -876,6 +985,7 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
 (defvar evil-state)
 (declare-function evil-mode "evil-core")
 (declare-function evil-normal-state "evil-states")
+(declare-function evil-insert-state "evil-states")
 (declare-function evil-ex-completed-binding "evil-ex")
 (declare-function evil-write "evil-commands")
 
@@ -898,25 +1008,62 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
               (should (eq (evil-ex-completed-binding "w") #'evil-write)))))
       (unless evil-mode-was (evil-mode -1)))))
 
-(ert-deftest alcove-evil-answers-permission-with-one-key ()
-  "With Evil in normal state, o, a and r answer a permission request."
-  (skip-unless (require 'evil nil t))
-  (let ((evil-mode-was evil-mode))
-    (evil-mode 1)
-    (unwind-protect
-        (alcove-test--with-agent (opencode "opencode-session")
-          (with-current-buffer (alcove-test--open dir)
-            (alcove-test--send (nth 0 alcove-test--prompts))
-            (alcove-test--finish)
-            (alcove-test--send (nth 1 alcove-test--prompts))
-            (alcove-test--request)
-            (evil-normal-state)
-            (should (eq (key-binding "o") #'alcove-answer))
-            (should (eq (key-binding "r") #'alcove-answer))
-            (alcove-answer "o")
-            (alcove-test--finish)
-            (should-not (eq (key-binding "o") #'alcove-answer))))
-      (unless evil-mode-was (evil-mode -1)))))
+(defmacro alcove-test--with-evil (&rest body)
+  "Run BODY with Evil on, if Evil can be loaded; skip the test if not."
+  (declare (indent 0))
+  `(progn
+     (skip-unless (require 'evil nil t))
+     (let ((evil-mode-was evil-mode))
+       (evil-mode 1)
+       (unwind-protect (progn ,@body)
+         (unless evil-mode-was (evil-mode -1))))))
+
+(ert-deftest alcove-evil-moves-to-a-permission-option ()
+  "With Evil, a request puts the cursor on its first option in normal state;
+j moves to the next, RET chooses it, and insert state comes back after."
+  (alcove-test--with-evil
+    (alcove-test--with-agent (opencode "opencode-session")
+      (with-current-buffer (alcove-test--open dir)
+        (alcove-test--send (nth 0 alcove-test--prompts))
+        (alcove-test--finish)
+        (evil-insert-state)
+        (alcove-test--send (nth 1 alcove-test--prompts))
+        (alcove-test--request)
+        (should (eq evil-state 'normal))
+        (should (equal (plist-get (get-text-property (point) 'alcove-option) :name)
+                       "Allow once"))
+        (execute-kbd-macro "j")
+        (should (equal (plist-get (get-text-property (point) 'alcove-option) :name)
+                       "Always allow"))
+        (execute-kbd-macro (kbd "RET"))
+        (should-not (alcove-turn-requests alcove--turn))
+        (should (eq evil-state 'insert))
+        (alcove-test--finish)))))
+
+(ert-deftest alcove-evil-moves-in-lists ()
+  "With Evil, a list is in motion state: j, k, G and gg move, RET chooses, q cancels."
+  (alcove-test--with-evil
+    (alcove-test--with-agent (opencode "opencode-session")
+      (with-current-buffer (alcove-test--open dir)
+        (let (chosen)
+          (alcove--choose "Pick" '(("One" 1) ("Two" 2) ("Three" 3) ("Four" 4))
+                         :then (lambda (value) (setq chosen value)))
+          (with-current-buffer (alcove-test--list)
+            (should (eq evil-state 'motion))
+            (execute-kbd-macro "G")
+            (should (looking-at-p "Four"))
+            (execute-kbd-macro "gg")
+            (should (looking-at-p "One"))
+            (execute-kbd-macro "jj")
+            (should (looking-at-p "Three"))
+            (execute-kbd-macro (kbd "RET")))
+          (should (eq chosen 3))
+          (alcove--choose "Pick" '(("One" 1) ("Two" 2))
+                         :then (lambda (value) (setq chosen value))
+                         :cancel (lambda () (setq chosen 'cancelled)))
+          (with-current-buffer (alcove-test--list)
+            (execute-kbd-macro "q"))
+          (should (eq chosen 'cancelled)))))))
 
 (provide 'alcove-test)
 ;;; alcove-test.el ends here

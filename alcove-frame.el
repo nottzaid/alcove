@@ -103,6 +103,13 @@ manager rule to float popups."
                               (side . bottom)
                               (window-height . ,alcove-window-height))))))
 
+(defun alcove-frame-swap (window buffer)
+  "Show BUFFER in WINDOW in place of its buffer, though WINDOW is dedicated."
+  (let ((dedicated (window-dedicated-p window)))
+    (set-window-dedicated-p window nil)
+    (set-window-buffer window buffer)
+    (set-window-dedicated-p window dedicated)))
+
 (defun alcove-frame-reveal (buffer title)
   "Bring BUFFER's popup, titled TITLE, into view if it is hidden."
   (unless (alcove-frame-visible-p buffer)

@@ -92,6 +92,10 @@ Its background is the text's, whatever colour the theme gives fringes."
   "The line saying what the agent did."
   :group 'alcove)
 
+(defface alcove-choice-row '((t :inherit hl-line))
+  "The choice under the cursor."
+  :group 'alcove)
+
 (defface alcove-file-link '((t :underline t))
   "A file name that opens the file when clicked."
   :group 'alcove)
@@ -117,7 +121,7 @@ Its background is the text's, whatever colour the theme gives fringes."
   '((done "✓" "+") (failed "✗" "x") (pending "○" "-") (thought "✻" "*")
     (request "?" "?") (cancelled "⊘" "/") (todo "☐" "[ ]") (doing "◐" "[~]")
     (finished "☑" "[x]") (more "…" "...") (bar "▎" "|") (dot "·" "-")
-    (selected "●" "*") (unselected "○" " "))
+    (selected "●" "*") (unselected "○" "-"))
   "Glyphs by name, each with an ASCII fallback.")
 
 (defconst alcove-turn--spinner '("◐" "◓" "◑" "◒")
@@ -129,6 +133,16 @@ Its background is the text's, whatever colour the theme gives fringes."
     (if (char-displayable-p (string-to-char (car entry)))
         (car entry)
       (cadr entry))))
+
+(defun alcove-turn-title-bar ()
+  "Return the bar to set before a heading.
+On graphical displays it is a thin stretch of colour, elsewhere a
+box-drawing character."
+  (if (display-graphic-p)
+      (concat (propertize " " 'display '(space :width 0.25)
+                          'face '(:inherit alcove-prompt-bar :inverse-video t))
+              (propertize " " 'display '(space :width 1.75)))
+    (propertize (concat (alcove-turn-glyph 'bar) " ") 'face 'alcove-prompt-bar)))
 
 (defun alcove-turn-spinner ()
   "Return the spinner frame for the current moment."
@@ -287,18 +301,17 @@ Return the block whose text changed, or nil if nothing visible did."
                       'display '(space :align-to right))
           "\n"))
 
-(defun alcove-turn-block-string (block running root width &optional keys)
+(defun alcove-turn-block-string (block running root width)
   "Return the text for BLOCK.
 RUNNING is non-nil while the turn is in progress; ROOT shortens paths;
-WIDTH limits one-line summaries.  KEYS lists the keys that answer a
-permission request, as from `alcove-turn-request-keys'."
+WIDTH limits one-line summaries."
   (pcase (alcove-turn-block-kind block)
     ('message (let ((text (alcove-turn--text block)))
                 (if (string-empty-p text) "" (concat (string-trim-left text "\n+") "\n"))))
     ('thought (alcove-turn--thought-string block width))
     ('tool (alcove-turn--tool-string block running root))
     ('plan (alcove-turn--plan-string block))
-    ('request (alcove-turn--request-string block root keys))
+    ('request (alcove-turn--request-string block root))
     (_ "")))
 
 (defun alcove-turn-separator (previous block)
@@ -373,21 +386,6 @@ RUNNING animates it while the turn is in progress; ROOT shortens paths."
 (defvar alcove-turn-option-map (make-sparse-keymap)
   "Keymap on each option of a permission request; alcove.el binds it.")
 
-(defconst alcove-turn--kind-keys
-  '(("allow_once" . "o") ("allow_always" . "a") ("reject_once" . "r") ("reject_always" . "R"))
-  "Keys for the standard kinds of permission option.")
-
-(defun alcove-turn-request-keys (request)
-  "Return an alist of (KEY . OPTION) for the permission REQUEST."
-  (let ((used nil) (n 0) (keys nil))
-    (dolist (option (plist-get request :options))
-      (let ((key (cdr (assoc (plist-get option :kind) alcove-turn--kind-keys))))
-        (when (or (null key) (member key used))
-          (setq key (number-to-string (cl-incf n))))
-        (push key used)
-        (push (cons key option) keys)))
-    (nreverse keys)))
-
 (defun alcove-turn--diff-lines (old new)
   "Return the changed lines between the strings OLD and NEW, as a list."
   (let ((a (make-temp-file "alcove-old")) (b (make-temp-file "alcove-new")))
@@ -431,32 +429,34 @@ Paths under ROOT are shortened."
       (list (propertize (concat "$ " (alcove-turn--relativize command root))
                         'face 'alcove-code))))))
 
-(defun alcove-turn--request-string (block root keys)
-  "Return the permission request BLOCK, offering KEYS, with paths under ROOT."
-  (let* ((request (alcove-turn-block-request block))
-         (tool (plist-get request :toolCall))
+(defun alcove-turn-request-title (request root)
+  "Return the one-line title of the permission REQUEST, paths under ROOT shortened."
+  (let* ((tool (plist-get request :toolCall))
          (title (alcove-turn--relativize
                  (or (plist-get tool :title) (plist-get tool :kind) "Permission")
-                 root))
-         (title (car (split-string (string-trim title) "\n"))))
+                 root)))
+    (car (split-string (string-trim title) "\n"))))
+
+(defun alcove-turn--request-string (block root)
+  "Return the permission request BLOCK, with paths under ROOT shortened.
+Each option is a line of its own; RET on it, or a click, chooses it."
+  (let ((request (alcove-turn-block-request block)))
     (concat
      "  " (propertize (alcove-turn-glyph 'request) 'face 'alcove-request) " "
-     (propertize title 'face 'alcove-request) "\n"
+     (propertize (alcove-turn-request-title request root) 'face 'alcove-request) "\n"
      (mapconcat (lambda (line)
                   (propertize (concat "    " line "\n") 'wrap-prefix "      "))
-                (alcove-turn--request-preview tool root) "")
-     (propertize
-      (concat "    "
-              (mapconcat (lambda (pair)
-                           (propertize (concat (propertize (car pair) 'face 'alcove-key) " "
-                                               (plist-get (cdr pair) :name))
-                                       'alcove-key (car pair)
-                                       'keymap alcove-turn-option-map
-                                       'mouse-face 'highlight
-                                       'help-echo "Click or press RET to choose this"))
-                         keys "   "))
-      'wrap-prefix "    ")
-     "\n")))
+                (alcove-turn--request-preview (plist-get request :toolCall) root) "")
+     (mapconcat (lambda (option)
+                  ;; The whole line, so RET works wherever the cursor is on it.
+                  (propertize (concat "    " (propertize (alcove-turn-glyph 'unselected)
+                                                         'face 'alcove-summary)
+                                      " " (plist-get option :name) "\n")
+                              'alcove-option option
+                              'keymap alcove-turn-option-map
+                              'mouse-face 'highlight
+                              'help-echo "Click or press RET to choose this"))
+                (plist-get request :options) ""))))
 
 ;;;; The finished turn
 
