@@ -26,7 +26,7 @@ add other ACP agents.
 
 ```elisp
 (use-package alcove
-  :vc (:url "https://github.com/nottzaid/emacs-oc")
+  :vc (:url "https://github.com/nottzaid/alcove")
   :bind (("C-c o" . alcove)
          ("C-c h" . alcove-toggle)))
 ```
