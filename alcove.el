@@ -1191,6 +1191,8 @@ key shown beside each option.
 \\{alcove-mode-map}"
   (setq-local word-wrap t
               truncate-lines nil
+              ;; Even with `global-display-line-numbers-mode', a popup has none.
+              display-line-numbers-type nil
               mode-line-format '(:eval (alcove--mode-line))
               header-line-format nil)
   (add-hook 'after-change-functions #'alcove--update-placeholder nil t)
