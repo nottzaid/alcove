@@ -43,6 +43,11 @@
   "The bar beside your prompt; its foreground is the bar's colour."
   :group 'alcove)
 
+(defface alcove-prompt-bar-fringe '((t :inherit (alcove-prompt-bar default)))
+  "The prompt bar drawn in the fringe.
+Its background is the text's, whatever colour the theme gives fringes."
+  :group 'alcove)
+
 (defface alcove-placeholder '((t :inherit shadow :slant italic))
   "The hint shown in an empty prompt."
   :group 'alcove)
