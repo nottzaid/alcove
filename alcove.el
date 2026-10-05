@@ -4,7 +4,7 @@
 ;; SPDX-License-Identifier: MIT
 
 ;; Author: nottzaid
-;; Version: 0.4.0
+;; Version: 0.4.1
 ;; Package-Requires: ((emacs "30.1"))
 ;; Keywords: tools, convenience
 ;; URL: https://github.com/nottzaid/alcove
@@ -35,7 +35,7 @@
 (require 'alcove-turn)
 (require 'alcove-frame)
 
-(defconst alcove-version "0.4.0"
+(defconst alcove-version "0.4.1"
   "The version of alcove.")
 
 (defgroup alcove nil
