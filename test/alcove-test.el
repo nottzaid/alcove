@@ -430,8 +430,71 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
   (alcove-test--with-agent (opencode "opencode-session")
     (with-current-buffer (alcove-test--open dir)
       (let ((hint (substring-no-properties (overlay-get alcove--placeholder 'after-string))))
-        (dolist (text '("C-c C-m model" "C-c C-e effort" "C-c C-o options" "Ask OpenCode"))
+        (dolist (text '("C-c C-a agent" "C-c C-m model" "C-c C-e effort" "Ask OpenCode"))
           (should (string-search text hint)))))))
+
+;;;; Agents
+
+(defun alcove-test--fake (agent transcript dir)
+  "Return an `alcove-agents' entry for AGENT replaying TRANSCRIPT in DIR."
+  (cons agent (list :name (plist-get (alist-get agent alcove-agents) :name)
+                    :command (list (expand-file-name invocation-name invocation-directory)
+                                   "--batch" "-Q" "-l"
+                                   (expand-file-name "alcove-fake-agent.el" alcove-test--dir)
+                                   "-f" "alcove-fake-agent" (alcove-test--transcript transcript)
+                                   dir))))
+
+(ert-deftest alcove-switches-agent-in-the-popup ()
+  "C-c C-a starts the popup over with another agent, and says so in the mode line."
+  (let* ((dir (alcove-test--project))
+         (alcove-agents (list (alcove-test--fake 'opencode "opencode-session" dir)
+                             (alcove-test--fake 'claude "claude-session" dir)))
+         (alcove-default-agent 'opencode)
+         (alcove--connections nil)
+         (alcove--last-agent nil)
+         (alcove--sessions (make-hash-table :test #'equal))
+         shown)
+    (unwind-protect
+        (with-current-buffer (alcove-test--open dir)
+          (cl-letf (((symbol-function 'read-char-choice)
+                     (lambda (prompt _keys &rest _)
+                       (setq shown (substring-no-properties prompt))
+                       (alcove-test--key-for "Claude Code" shown))))
+            (alcove-switch-agent))
+          (should (string-search "● OpenCode" shown))
+          (alcove-test--wait (lambda () (eq alcove--state 'ready)) "Claude's session")
+          (should (eq alcove--agent 'claude))
+          (should (string-search "Claude Code" (buffer-name)))
+          (should (string-match-p "\\` Claude Code" (substring-no-properties (alcove--mode-line))))
+          (should (string-search "Ask Claude Code" (alcove-test--hint))))
+      (mapc #'kill-buffer (alcove--popups))
+      (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
+      (delete-directory dir t))))
+
+(ert-deftest alcove-says-when-it-reuses-the-last-agent ()
+  "Opening a popup with the agent used last says so, and how to switch."
+  (let* ((one (alcove-test--project))
+         (two (alcove-test--project))
+         (alcove-agents (list (alcove-test--fake 'opencode "opencode-session" one)
+                             (alcove-test--fake 'claude "claude-session" one)))
+         (alcove-default-agent nil)
+         (alcove--connections nil)
+         (alcove--last-agent nil)
+         (alcove--sessions (make-hash-table :test #'equal)))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'read-char-choice)
+                     (lambda (prompt _keys &rest _)
+                       (alcove-test--key-for "OpenCode" (substring-no-properties prompt)))))
+            (let ((default-directory (file-name-as-directory one))) (alcove)))
+          (should (eq alcove--last-agent 'opencode))
+          (let ((default-directory (file-name-as-directory two))) (alcove))
+          (should (string-search "OpenCode, as last time; C-c C-a switches agent"
+                                 (alcove-test--last-message))))
+      (mapc #'kill-buffer (alcove--popups))
+      (pcase-dolist (`(,_ . ,conn) alcove--connections) (alcove-acp-stop conn))
+      (delete-directory one t)
+      (delete-directory two t))))
 
 ;;;; Hints
 

@@ -318,10 +318,11 @@ One of `starting', `loading', `reviving', `ready' or `failed'.")
   "Return non-nil if AGENT's program can be found."
   (executable-find (car (plist-get (alcove--spec agent) :command))))
 
-(defun alcove--read-agent (&optional title)
+(defun alcove--read-agent (&optional title current)
   "Ask which agent to use, in a menu headed TITLE; return it.
-Only agents whose programs can be found are offered.  When just one
-can, it is used without asking."
+CURRENT, or else the agent used last, is marked.  Only agents whose
+programs can be found are offered.  When just one can, it is used
+without asking."
   (let* ((agents (mapcar #'car alcove-agents))
          (installed (cl-remove-if-not #'alcove--installed-p agents))
          (missing (cl-remove-if #'alcove--installed-p agents)))
@@ -335,7 +336,7 @@ can, it is used without asking."
       (_ (alcove--menu (or title "Agent")
                       (mapcar (lambda (agent) (list (alcove--agent-name agent) agent))
                               installed)
-                      alcove--last-agent
+                      (or current alcove--last-agent)
                       (and missing (format "Not installed: %s"
                                            (mapconcat #'alcove--agent-name missing ", "))))))))
 
@@ -506,9 +507,9 @@ session couldn't be opened, it says why and how to retry."
      "\n" (alcove--prompt-bar)
      (alcove--key-hints
       (cond (failed `((,send . "retries") ("C-c ?" . "all keys")))
-            (answered '(("C-c C-n" . "new session") ("C-c C-m" . "model")
-                        ("C-c ?" . "all keys")))
-            (t '(("C-c C-m" . "model") ("C-c C-e" . "effort") ("C-c C-o" . "options")
+            (answered '(("C-c C-n" . "new session") ("C-c C-a" . "agent")
+                        ("C-c C-m" . "model") ("C-c ?" . "all keys")))
+            (t '(("C-c C-a" . "agent") ("C-c C-m" . "model") ("C-c C-e" . "effort")
                  ("C-c ?" . "all keys"))))))))
 
 (when (fboundp 'define-fringe-bitmap)
@@ -1382,7 +1383,9 @@ The model, effort and mode it names can be clicked to change them."
                                    "mouse-1: choose the reasoning effort"))
                       (and mode (alcove--mode-line-button
                                  mode #'alcove-set-option "mouse-1: change an option")))))
-         (left (concat " " (propertize (alcove--agent-name alcove--agent) 'face 'alcove-mode-line-agent)
+         (left (concat " " (alcove--mode-line-button
+                            (propertize (alcove--agent-name alcove--agent) 'face 'alcove-mode-line-agent)
+                            #'alcove-switch-agent "mouse-1: switch to another agent")
                        (mapconcat (lambda (part) (concat " " (alcove-turn-glyph 'dot) " " part))
                                   parts "")))
          (right (alcove--mode-line-status)))
@@ -1440,6 +1443,7 @@ Each run of text keeps its properties."
   "C-c C-e" #'alcove-select-effort
   "C-c C-o" #'alcove-set-option
   "C-c C-n" #'alcove-new-session
+  "C-c C-a" #'alcove-switch-agent
   "C-c C-r" #'alcove-resume
   "C-c C-x" #'alcove-clear-context
   "C-c ?" #'alcove-keys)
@@ -1525,10 +1529,12 @@ it should use."
   (interactive "P")
   (let* ((context (alcove--region-context))
          (root (alcove--project-root))
-         (buffer (and (not choose-agent) (alcove--project-popup root))))
+         (buffer (and (not choose-agent) (alcove--project-popup root)))
+         (remembered nil))
     (if (and buffer (not context) (alcove-frame-selected-p buffer))
         (alcove-dismiss)
       (unless buffer
+        (setq remembered (and (not choose-agent) (not alcove-default-agent) alcove--last-agent))
         (setq buffer (alcove--create (if choose-agent (alcove--read-agent) (alcove--default-agent))
                                     root))
         (with-current-buffer buffer (alcove--open-session)))
@@ -1536,7 +1542,10 @@ it should use."
         (with-current-buffer buffer (alcove--add-context context)))
       (unless (frame-parameter nil 'alcove-buffer)
         (with-current-buffer buffer (setq alcove--origin-frame (selected-frame))))
-      (alcove--show buffer))))
+      (alcove--show buffer)
+      (when remembered
+        (message "%s, as last time; %s switches agent" (alcove--agent-name remembered)
+                 (alcove--key-text 'alcove-switch-agent))))))
 
 ;;;###autoload
 (defun alcove-resume (&optional choose-agent)
@@ -1599,18 +1608,39 @@ With a prefix argument CHOOSE-AGENT, ask which agent's sessions to list."
 
 (defun alcove-new-session (&optional choose-agent)
   "Start over in this popup with a new session.
-With a prefix argument CHOOSE-AGENT, ask which agent to use."
+With a prefix argument CHOOSE-AGENT, ask which agent to use.  The old
+session can still be resumed."
   (interactive "P" alcove-mode)
+  (alcove--start-over (if choose-agent
+                         (alcove--read-agent "Agent" alcove--agent)
+                       alcove--agent)))
+
+(defun alcove-switch-agent ()
+  "Start a new session in this popup with another agent.
+The old session can still be resumed."
+  (interactive nil alcove-mode)
+  (unless (cdr (cl-remove-if-not #'alcove--installed-p (mapcar #'car alcove-agents)))
+    (user-error "%s is the only agent installed" (alcove--agent-name alcove--agent)))
+  (let ((agent (alcove--read-agent "Agent" alcove--agent)))
+    (if (eq agent alcove--agent)
+        (message "%s it is" (alcove--agent-name agent))
+      (alcove--start-over agent))))
+
+(defun alcove--start-over (agent)
+  "Start a new session with AGENT in this popup."
   (when (alcove--busy-p)
     (user-error "%s is still working" (alcove--agent-name alcove--agent)))
   (let ((inhibit-read-only t))
     (when alcove--session (remhash alcove--session alcove--sessions))
-    (when choose-agent
-      (setq alcove--agent (alcove--read-agent)
-            alcove--last-agent alcove--agent
-            alcove--conn nil))
+    (unless (eq agent alcove--agent)
+      (setq alcove--agent agent
+            alcove--last-agent agent
+            alcove--conn nil)
+      (rename-buffer (generate-new-buffer-name
+                      (format "*alcove: %s (%s)*" (file-name-nondirectory alcove--root)
+                              (alcove--agent-name agent)))))
     (setq alcove--session nil alcove--turn nil alcove--options nil alcove--usage nil
-          alcove--context-warned nil)
+          alcove--context-warned nil alcove--state nil alcove--problem nil)
     (erase-buffer)
     (alcove--compose)
     (alcove--open-session)))
@@ -1699,7 +1729,8 @@ do; choose one with C-c C-m"
   (interactive nil alcove-mode)
   (let ((actions
          (delq nil
-               (list '("Model" alcove-select-model)
+               (list '("Agent" alcove-switch-agent)
+                     '("Model" alcove-select-model)
                      '("Effort" alcove-select-effort)
                      '("Options" alcove-set-option)
                      '("New session" alcove-new-session)
