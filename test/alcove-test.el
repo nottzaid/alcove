@@ -376,6 +376,24 @@ SPEC is (AGENT TRANSCRIPT); AGENT is the name it goes by in
       (mapc #'kill-buffer (alcove--popups))
       (delete-directory dir t))))
 
+(ert-deftest alcove-explains-an-agent-it-cant-find ()
+  "A popup whose agent program isn't on `exec-path' says so, and how to fix it."
+  (let* ((dir (alcove-test--project))
+         (alcove-agents '((codex :name "Codex" :command ("alcove-no-such-program")
+                                :install "npm install -g @agentclientprotocol/codex-acp")))
+         (alcove-default-agent 'codex)
+         (alcove--connections nil)
+         (alcove--sessions (make-hash-table :test #'equal)))
+    (unwind-protect
+        (with-current-buffer (let ((default-directory (file-name-as-directory dir)))
+                               (alcove)
+                               (current-buffer))
+          (alcove-test--wait (lambda () (eq alcove--state 'failed)) "the failure")
+          (should (equal alcove--problem
+                         (format-message "Can't find `alcove-no-such-program' on `exec-path'. Install Codex (npm install -g @agentclientprotocol/codex-acp), or add its directory to `exec-path'"))))
+      (mapc #'kill-buffer (alcove--popups))
+      (delete-directory dir t))))
+
 (ert-deftest alcove-acp-error-text-reads-details ()
   "Error details are shown however the agent nests them."
   (should (equal (alcove-acp-error-text '(:code -32603 :message "Internal error"

@@ -162,7 +162,7 @@ One of `starting', `loading', `reviving', `ready' or `failed'.")
                        (propertize
                         (if (alcove--installed-p agent)
                             (concat "  " (string-join (plist-get (alcove--spec agent) :command) " "))
-                          (concat "  not installed: " (plist-get (alcove--spec agent) :install)))
+                          (concat "  not found: " (plist-get (alcove--spec agent) :install)))
                         'face 'completions-annotations))))
          (default (and alcove--last-agent (alcove--agent-name alcove--last-agent)))
          (choice (completing-read
@@ -193,8 +193,12 @@ ON-ERROR is called with a description if that fails."
      ((alcove-acp-live-p conn)
       (push (cons on-ready on-error) (alist-get agent alcove--waiting)))
      ((not (alcove--installed-p agent))
-      (funcall on-error (format "%s isn't installed (%s)" (alcove--agent-name agent)
-                                (plist-get (alcove--spec agent) :install))))
+      (funcall on-error
+               (format-message
+                (concat "Can't find `%s' on `exec-path'. Install %s (%s), "
+                        "or add its directory to `exec-path'")
+                (car (plist-get (alcove--spec agent) :command)) (alcove--agent-name agent)
+                (plist-get (alcove--spec agent) :install))))
      (t
       (setf (alist-get agent alcove--waiting) (list (cons on-ready on-error)))
       (condition-case err
